@@ -1,18 +1,36 @@
-"""Repairs issues for integrations that are going to break.
+"""Repairs issues for integrations and cards that are going to break.
 
-None of these are fixable in place, because the code lives in someone else's
-repository. What the user can do is real though: update the integration, raise
-it upstream, or replace it before the deadline.
+Summary and individual alert issues are fixable directly in Repairs: users can
+snooze (30 to 180 days), permanently ignore, trigger a local rescan, or copy a
+secret-scrubbed GitHub issue draft.
 """
 
 from __future__ import annotations
 
+import re
+from typing import Any
 from urllib.parse import quote_plus
 
+import voluptuous as vol
+from homeassistant import const as ha_const
+from homeassistant.components.repairs import RepairsFlow
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
-from .const import DOMAIN, ISSUE_ID
+from .const import (
+    CONF_SNOOZE_DAYS,
+    CONF_SNOOZE_DOMAINS,
+    DOMAIN,
+    ISSUE_ID,
+    SNOOZE_DAYS_CHOICES,
+    SNOOZE_DAYS_DEFAULT,
+)
+from .services import apply_suppression_options
 
 LEARN_MORE_URL = "https://booyaka101.github.io/hass-breakage-radar/"
 
@@ -25,13 +43,119 @@ IMMINENT_ISSUE_PREFIX = "imminent_"
 BROKEN_CARD_PREFIX = "card_broken_"
 IMMINENT_CARD_PREFIX = "card_imminent_"
 ALERT_PREFIXES = (BROKEN_ISSUE_PREFIX, IMMINENT_ISSUE_PREFIX)
+INDIVIDUAL_ISSUE_PREFIXES = (
+    BROKEN_ISSUE_PREFIX,
+    IMMINENT_ISSUE_PREFIX,
+    BROKEN_CARD_PREFIX,
+    IMMINENT_CARD_PREFIX,
+)
+COMPONENT_ACTION_OPTIONS = ("snooze", "ignore", "rescan")
 
 #: Keeps the summary description readable when a lot is scheduled.
 MAX_SCHEDULE_LINES = 8
 MAX_DOMAINS_PER_LINE = 6
+MAX_SUMMARY_RESOLUTIONS = 4
+MAX_DRAFT_FINDINGS = 5
 
 # Issue titles are untrusted text inside Markdown link labels, not markup.
 _MARKDOWN_ESCAPES = str.maketrans({char: f"\\{char}" for char in "\\[]()*_`<>"})
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # URL userinfo credentials
+    (re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@"), r"\1<redacted>@"),
+    # Sensitive query parameters
+    (
+        re.compile(
+            r"([?&](?:token|api_key|apikey|key|secret|password|access_token|auth)=)[^&\s#]+",
+            re.IGNORECASE,
+        ),
+        r"\1<redacted>",
+    ),
+    # GitHub, OpenAI, Google, JWT, and Bearer/Basic tokens
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})"), "<redacted-token>"),
+    (re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE), "<redacted-auth>"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b"), "<redacted-jwt>"),
+    (re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"), "<redacted-key>"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"), "<redacted-key>"),
+    # Generic key=value secrets
+    (
+        re.compile(
+            r"\b(password|api_key|apikey|access_token|secret|token)\s*[:=]\s*['\"]?[^\s,'\";]{6,}['\"]?",
+            re.IGNORECASE,
+        ),
+        r"\1=<redacted>",
+    ),
+    # Local absolute paths before custom_components/ or www/
+    (
+        re.compile(r"(?:[A-Za-z]:)?(?:[/\\][^/\s\\]+)+[/\\]((?:custom_components|www)[/\\][^\s`\"']+)"),
+        r"\1",
+    ),
+    # Home/user directories
+    (re.compile(r"(?:[A-Za-z]:\\Users\\[^\\\s]+|/(?:home|Users)/[^/\s]+)"), "<home>"),
+    # Email addresses
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "<redacted-email>"),
+)
+
+
+def scrub_secrets(text: str) -> str:
+    """Redact credentials, tokens, emails, and local user paths from text."""
+    cleaned = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        cleaned = pattern.sub(replacement, cleaned)
+    return cleaned.replace("\\", "/") if "custom_components\\" in cleaned or "www\\" in cleaned else cleaned
+
+
+def build_issue_draft(
+    report: dict[str, Any],
+    name: str,
+    kind: str,
+    release: str,
+    link: dict[str, Any] | None = None,
+) -> str:
+    """Build a secret-scrubbed Markdown GitHub issue draft for one warning."""
+    component_kind = "card" if kind in ("card", "cards") else "integration"
+    installed_version = (
+        (report.get("installed_versions") or {}).get(name, "")
+        if component_kind == "integration"
+        else ""
+    )
+    ha_version = getattr(ha_const, "__version__", "") or report.get("index_core_version") or "unknown"
+    details = [
+        d
+        for d in (report.get("details") or [])
+        if d.get("domain") == name and d.get("kind", "integration") == component_kind
+    ][:MAX_DRAFT_FINDINGS]
+
+    lines = [
+        f"### Home Assistant {release} compatibility: `{name}`",
+        "",
+        f"- **Component:** `{name}` ({component_kind})",
+        f"- **Installed version:** {installed_version or 'not detected'}",
+        f"- **Home Assistant version:** {ha_version}",
+        f"- **Target breaking release:** {release}",
+    ]
+    if details:
+        lines.extend(["", "**Findings:**"])
+        for detail in details:
+            rel_file = scrub_secrets(str(detail.get("file") or ""))
+            line_no = detail.get("line") or 0
+            loc = f"`{rel_file}:{line_no}`" if rel_file and line_no else f"`{rel_file}`" if rel_file else ""
+            rule_id = detail.get("rule_id") or ""
+            msg = scrub_secrets(str(detail.get("message") or "")).strip()
+            bullet = f"- `{rule_id}` (breaks in {detail.get('breaks_in', release)})"
+            if loc:
+                bullet += f" at {loc}"
+            if msg:
+                bullet += f": {msg}"
+            lines.append(bullet)
+            if learn_more := scrub_secrets(str(detail.get("learn_more") or "")):
+                if learn_more.startswith("http"):
+                    lines.append(f"  Reference: {learn_more}")
+    elif link and link.get("symbol"):
+        lines.extend(["", f"**Deprecated symbol:** `{scrub_secrets(str(link['symbol']))}`"])
+
+    draft = "\n".join(lines)
+    return scrub_secrets(draft)
 
 
 def format_schedule(schedule: list[dict], only: set[str] | None = None) -> str:
@@ -56,7 +180,8 @@ def format_schedule(schedule: list[dict], only: set[str] | None = None) -> str:
         names = ", ".join(f"`{name}`" for name in shown)
         if len(domains) > len(shown):
             names += f" and {len(domains) - len(shown)} more"
-        lines.append(f"- **{group['due']}** ({group['release']}): {names}")
+        date_label = f" ({group['release']})" if group.get("when") != "unscheduled" else ""
+        lines.append(f"- **{group['due']}**{date_label}: {names}")
     if hidden:
         lines.append(f"- ...and {hidden} more further out.")
     return "\n".join(lines)
@@ -65,6 +190,62 @@ def format_schedule(schedule: list[dict], only: set[str] | None = None) -> str:
 def plural(count: int, singular: str, plural_form: str | None = None) -> str:
     """``1 integration`` / ``9 integrations``, since a title cannot say (s)."""
     return singular if count == 1 else (plural_form or f"{singular}s")
+
+
+def _release_label(hint: dict) -> str:
+    return f"[tag {hint['tag']}]({hint['url']}) (integration version {hint['version']})"
+
+
+def _release_evidence(hint: dict) -> str:
+    symbol = (hint.get("symbol") or "").translate(_MARKDOWN_ESCAPES)
+    finding = f"the finding for {symbol}" if symbol else "one flagged finding"
+    return f"Radar did not detect {finding} in the source for {_release_label(hint)}."
+
+
+def _closed_issue(report: dict) -> str:
+    title = (report.get("title") or "").translate(_MARKDOWN_ESCAPES)
+    reason = report.get("state_reason")
+    closure = {
+        "completed": "GitHub marks it completed, but that does not confirm a release contains a fix.",
+        "not_planned": "GitHub marks it not planned.",
+        "duplicate": "GitHub marks it as a duplicate. Check the linked issue for progress.",
+    }.get(reason if isinstance(reason, str) else "", "Closure alone does not confirm a fix.")
+    return f"It was reported and closed: [#{report['number']} {title}]({report['url']}). {closure}"
+
+
+def _summary_resolutions(report: dict, integrations: set[str], cards: set[str]) -> str:
+    """Show useful evidence even before a component gets its own Repairs card."""
+    lines = []
+    seen: set[tuple[str, str]] = set()
+    for detail in report.get("details") or []:
+        name = detail["domain"]
+        kind = detail.get("kind", "integration")
+        key = (kind, name)
+        if key in seen or name not in (cards if kind == "card" else integrations):
+            continue
+        hint = detail.get("release_hint")
+        issue = detail.get("upstream_report") or {}
+        avail_update = detail.get("available_update_version")
+        if hint:
+            text = _release_evidence(hint)
+        elif avail_update:
+            text = f"Update {str(avail_update).translate(_MARKDOWN_ESCAPES)} is available in Home Assistant (rescan after updating to verify)."
+        elif issue.get("state") == "closed":
+            text = _closed_issue(issue)
+        else:
+            continue
+        seen.add(key)
+        suffix = " card" if kind == "card" else ""
+        lines.append(f"- `{name}`{suffix}: {text}")
+        if len(lines) == MAX_SUMMARY_RESOLUTIONS:
+            break
+    if not lines:
+        return ""
+    return (
+        "\n\n**Upstream updates**\n\n"
+        + "\n".join(lines)
+        + "\n\nThe warnings still apply to the installed copies."
+    )
 
 
 def describe_links(link: dict | None) -> str:
@@ -84,35 +265,43 @@ def describe_links(link: dict | None) -> str:
     learn_more = link.get("learn_more") or ""
     report = link.get("report") or {}
     title = (report.get("title") or "").translate(_MARKDOWN_ESCAPES)
+    release_hint = link.get("release_hint")
+    available_update = link.get("available_update_version")
 
     parts: list[str] = []
-    if not repo_url:
+    if available_update:
+        parts.append(
+            f"Update `{available_update}` is available in Home Assistant. "
+            "Install the update and run a local rescan to verify whether this warning clears."
+        )
+    if release_hint:
+        parts.append(
+            f"{_release_evidence(release_hint)} "
+            "Check that version in Marketplace or HACS. The warning still applies to your installed copy."
+        )
+    if not repo_url and not release_hint:
         parts.append(
             "Check the integration's own repository for a newer release, and "
             "its issue tracker before reporting anything."
         )
-    elif link.get("archived"):
+    elif repo_url and link.get("archived"):
         parts.append(
-            f"[{repository}]({repo_url}) is archived, so no fix is coming. "
+            f"[{repository}]({repo_url}) is archived. "
             "Plan to replace this integration."
         )
-    else:
-        parts.append(
-            f"First check [{repository} releases]({repo_url}/releases) for a "
-            "version that fixes it."
-        )
+    elif repo_url:
+        if not release_hint:
+            parts.append(
+                f"First check [{repository} releases]({repo_url}/releases) for a version that fixes it."
+            )
         if report and report.get("state") == "open":
             parts.append(
                 f"It is already reported: [#{report['number']} "
                 f"{title}]({report['url']}). Add a reaction there "
                 "rather than opening another one."
             )
-        elif report:
-            parts.append(
-                f"It was reported and closed: [#{report['number']} "
-                f"{title}]({report['url']}), so a fix may already "
-                "have shipped."
-            )
+        elif report and report.get("state") == "closed":
+            parts.append(_closed_issue(report))
         elif link.get("issues_enabled") is False:
             parts.append(
                 "That repository does not accept issues, so there is nowhere "
@@ -121,21 +310,68 @@ def describe_links(link: dict | None) -> str:
         elif symbol:
             query = quote_plus(f"is:issue {symbol}")
             parts.append(
-                f"If there isn't one, [see whether it is already "
+                f"Before filing, [see whether it is already "
                 f"reported]({repo_url}/issues?q={query}). Adding a reaction to "
                 "an existing report helps the maintainer more than another "
                 "copy of it does."
             )
         else:
             parts.append(
-                f"If there isn't one, check [the issue tracker]({repo_url}/issues) "
+                f"Check [the issue tracker]({repo_url}/issues) "
                 "before reporting it, so the maintainer does not get duplicates."
             )
     if learn_more.startswith("http"):
         parts.append(f"[What Home Assistant is changing]({learn_more})")
     elif learn_more:
         parts.append(f"What Home Assistant is changing: `{learn_more}`")
+    parts.append("After updating, choose **Scan now** on the Breakage Radar device to check again.")
     return "\n\n".join(parts)
+
+
+def _unverified(report: dict, kind: str, name: str) -> bool:
+    """An ignore is intentional; missing results from an incomplete check are not."""
+    part = report.get("repair_verification", {}).get(kind, {})
+    if name in report.get("repair_ignored_domains", report.get("ignored_domains", ())):
+        return False
+    return name in part.get("unchecked", ()) or part.get("discovery_incomplete", False)
+
+
+def _same_installation(report: dict, kind: str, name: str, verified_version: str) -> bool:
+    """Do not carry a warning about a known older version over to its replacement."""
+    installed = (report.get("installed_versions") or {}).get(name)
+    return kind != "integrations" or not (verified_version and installed) or installed == verified_version
+
+
+def _with_scan_note(previous: str) -> str:
+    note = (
+        "\n\n**Not yet rechecked:** The latest scan could not verify this warning. "
+        "Open Upgrade preview on the Breakage Radar service page to see what could be checked."
+    )
+    return previous if previous.endswith(note) else previous + note
+
+
+def _retain_issue(hass: HomeAssistant, issue_id: str, issue) -> None:
+    """Keep a live warning, or leave a stored dismissal alone until a new finding."""
+    # Home Assistant only stores the dismissal for nonpersistent issues.
+    if (
+        issue is None or issue.severity is None or issue.translation_key is None
+        or not (issue.data or {}).get("local_evidence")
+    ):
+        return
+    placeholders = dict(issue.translation_placeholders or {})
+    placeholders["where"] = _with_scan_note(placeholders.get("where", ""))
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=True,
+        is_persistent=False,
+        severity=issue.severity,
+        translation_key=issue.translation_key,
+        translation_placeholders=placeholders,
+        learn_more_url=issue.learn_more_url,
+        data=issue.data,
+    )
 
 
 @callback
@@ -151,59 +387,89 @@ def _async_sync_alert_issues(hass: HomeAssistant, report: dict) -> None:
     broken_cards: dict[str, str] = report.get("broken_now_cards") or {}
     imminent_cards: dict[str, dict] = report.get("imminent_cards") or {}
     links: dict[str, dict] = report.get("links") or {}
+    card_links: dict[str, dict] = report.get("card_links", links)
+    installed = report.get("installed_versions") or {}
     due_by_release = {
         group["release"]: group["due"] for group in report.get("schedule") or []
     }
 
-    for prefix, bucket, key in (
-        (BROKEN_ISSUE_PREFIX, broken, "integration_broken"),
-        (BROKEN_CARD_PREFIX, broken_cards, "card_broken"),
+    for prefix, bucket, key, kind in (
+        (BROKEN_ISSUE_PREFIX, broken, "integration_broken", "integrations"),
+        (BROKEN_CARD_PREFIX, broken_cards, "card_broken", "cards"),
     ):
         for name, release in bucket.items():
+            link = (card_links if prefix == BROKEN_CARD_PREFIX else links).get(name, {})
+            where = describe_links(link)
+            issue_draft = build_issue_draft(report, name, kind, str(release), link)
             ir.async_create_issue(
                 hass,
                 DOMAIN,
                 f"{prefix}{name}",
-                is_fixable=False,
+                is_fixable=True,
                 is_persistent=False,
                 severity=ir.IssueSeverity.ERROR,
+                data={
+                    "local_evidence": True,
+                    "verified_version": (installed.get(name) or "") if kind == "integrations" else "",
+                    "domain": name,
+                    "kind": "card" if kind == "cards" else "integration",
+                    "release": str(release),
+                },
                 translation_key=key,
                 translation_placeholders={
                     "domain": name,
                     "release": str(release),
-                    "where": describe_links(links.get(name)),
+                    **(
+                        {"installed_version": (installed.get(name) or "Not detected").translate(_MARKDOWN_ESCAPES)}
+                        if prefix == BROKEN_ISSUE_PREFIX else {}
+                    ),
+                    "where": _with_scan_note(where) if _unverified(report, kind, name) else where,
+                    "issue_draft": issue_draft,
                 },
-                learn_more_url=links.get(name, {}).get("repo_url") or LEARN_MORE_URL,
+                learn_more_url=link.get("repo_url") or LEARN_MORE_URL,
             )
 
-    for prefix, bucket, key in (
-        (IMMINENT_ISSUE_PREFIX, imminent, "integration_imminent"),
-        (IMMINENT_CARD_PREFIX, imminent_cards, "card_imminent"),
+    for prefix, bucket, key, kind in (
+        (IMMINENT_ISSUE_PREFIX, imminent, "integration_imminent", "integrations"),
+        (IMMINENT_CARD_PREFIX, imminent_cards, "card_imminent", "cards"),
     ):
         for name, entry in bucket.items():
+            link = (card_links if prefix == IMMINENT_CARD_PREFIX else links).get(name, {})
             release = str(entry.get("release", ""))
             days = max(int(entry.get("days", 0)), 0)
+            where = describe_links(link)
+            issue_draft = build_issue_draft(report, name, kind, release, link)
             ir.async_create_issue(
                 hass,
                 DOMAIN,
                 f"{prefix}{name}",
-                is_fixable=False,
+                is_fixable=True,
                 is_persistent=False,
                 severity=ir.IssueSeverity.WARNING,
+                data={
+                    "local_evidence": True,
+                    "verified_version": (installed.get(name) or "") if kind == "integrations" else "",
+                    "domain": name,
+                    "kind": "card" if kind == "cards" else "integration",
+                    "release": release,
+                },
                 translation_key=key,
                 translation_placeholders={
                     "domain": name,
                     "release": release,
+                    **(
+                        {"installed_version": (installed.get(name) or "Not detected").translate(_MARKDOWN_ESCAPES)}
+                        if prefix == IMMINENT_ISSUE_PREFIX else {}
+                    ),
                     "days": str(days),
                     "day_word": plural(days, "day"),
                     "due": due_by_release.get(release, release),
-                    "where": describe_links(links.get(name)),
+                    "where": _with_scan_note(where) if _unverified(report, kind, name) else where,
+                    "issue_draft": issue_draft,
                 },
-                learn_more_url=links.get(name, {}).get("repo_url") or LEARN_MORE_URL,
+                learn_more_url=link.get("repo_url") or LEARN_MORE_URL,
             )
 
-    # Anything that dropped out of a level, including an uninstalled component
-    # that has vanished from the report, must lose its issue.
     async_get = getattr(ir, "async_get", None)
     if async_get is None:
         return
@@ -211,29 +477,66 @@ def _async_sync_alert_issues(hass: HomeAssistant, report: dict) -> None:
     for issue_domain, issue_id in list(getattr(registry, "issues", {})):
         if issue_domain != DOMAIN:
             continue
-        if issue_id.startswith(BROKEN_CARD_PREFIX):
-            if issue_id[len(BROKEN_CARD_PREFIX):] not in broken_cards:
-                ir.async_delete_issue(hass, DOMAIN, issue_id)
-        elif issue_id.startswith(IMMINENT_CARD_PREFIX):
-            if issue_id[len(IMMINENT_CARD_PREFIX):] not in imminent_cards:
-                ir.async_delete_issue(hass, DOMAIN, issue_id)
-        elif issue_id.startswith(BROKEN_ISSUE_PREFIX):
-            if issue_id[len(BROKEN_ISSUE_PREFIX):] not in broken:
-                ir.async_delete_issue(hass, DOMAIN, issue_id)
-        elif issue_id.startswith(IMMINENT_ISSUE_PREFIX):
-            if issue_id[len(IMMINENT_ISSUE_PREFIX):] not in imminent:
-                ir.async_delete_issue(hass, DOMAIN, issue_id)
+        for prefix, kind, current, other_alerts, summarised in (
+            (BROKEN_CARD_PREFIX, "cards", broken_cards, imminent_cards, "summarised_cards"),
+            (IMMINENT_CARD_PREFIX, "cards", imminent_cards, broken_cards, "summarised_cards"),
+            (BROKEN_ISSUE_PREFIX, "integrations", broken, imminent, "summarised_domains"),
+            (IMMINENT_ISSUE_PREFIX, "integrations", imminent, broken, "summarised_domains"),
+        ):
+            if issue_id.startswith(prefix):
+                name = issue_id[len(prefix):]
+                if name not in current:
+                    if (
+                        name not in other_alerts and name not in (report.get(summarised) or ())
+                        and _unverified(report, kind, name)
+                    ):
+                        issue = registry.async_get_issue(DOMAIN, issue_id)
+                        evidence = (issue.data or {}) if issue else {}
+                        if evidence.get("local_evidence") and _same_installation(
+                            report, kind, name, evidence.get("verified_version", ""),
+                        ):
+                            _retain_issue(hass, issue_id, issue)
+                        elif issue and issue.severity is not None:
+                            ir.async_delete_issue(hass, DOMAIN, issue_id)
+                    else:
+                        ir.async_delete_issue(hass, DOMAIN, issue_id)
+                break
 
 
 @callback
 def async_sync_issue(hass: HomeAssistant, report: dict) -> None:
     """Create, update or clear the Breakage Radar repairs issues."""
+    if report.get("upgrade_preview", {}).get("status") == "scanning":
+        return
     _async_sync_alert_issues(hass, report)
 
     summarised = report.get("summarised_domains") or []
     summarised_cards = report.get("summarised_cards") or []
     everything = set(summarised) | set(summarised_cards)
-    if not everything:
+    installed = report.get("installed_versions") or {}
+    # A string records the exact integration version; 2 means version not known.
+    members = {f"integrations:{name}": installed.get(name) or 2 for name in summarised}
+    members.update((f"cards:{name}", 2) for name in summarised_cards)
+    retained = []
+    if report.get("repair_verification") and (registry := ir.async_get(hass)):
+        previous = registry.async_get_issue(DOMAIN, ISSUE_ID)
+        if previous and previous.data:
+            for member in previous.data.keys() - members.keys():
+                kind, _, name = member.partition(":")
+                own_alerts = ("broken_now", "imminent") if kind == "integrations" else (
+                    "broken_now_cards", "imminent_cards"
+                )
+                # v1.24 and earlier used 1 even for public-index-only warnings.
+                evidence = previous.data[member]
+                version = evidence if isinstance(evidence, str) else ""
+                if (
+                    (evidence == 2 or version) and _unverified(report, kind, name)
+                    and _same_installation(report, kind, name, version)
+                    and not any(name in report.get(bucket, {}) for bucket in own_alerts)
+                ):
+                    retained.append((kind, name))
+                    members[member] = evidence
+    if not members:
         ir.async_delete_issue(hass, DOMAIN, ISSUE_ID)
         return
 
@@ -245,30 +548,275 @@ def async_sync_issue(hass: HomeAssistant, report: dict) -> None:
     ]
     first = remaining[0] if remaining else None
 
-    if summarised and summarised_cards:
+    integration_count = sum(member.startswith("integrations:") for member in members)
+    card_count = len(members) - integration_count
+    if integration_count and card_count:
         noun = "integrations and cards"
-    elif summarised_cards:
-        noun = plural(len(summarised_cards), "Lovelace card")
+    elif card_count:
+        noun = plural(card_count, "Lovelace card")
     else:
-        noun = plural(len(summarised), "integration")
+        noun = plural(integration_count, "integration")
 
+    resolutions = _summary_resolutions(report, set(summarised), set(summarised_cards))
+    unverified = any(_unverified(report, *member.split(":", 1)) for member in members)
+    if unverified:
+        resolutions = _with_scan_note(resolutions)
+    if retained:
+        names = ", ".join(
+            name.translate(_MARKDOWN_ESCAPES) + (" (card)" if kind == "cards" else "")
+            for kind, name in sorted(retained)
+        )
+        resolutions += f"\n\n**Previous warnings awaiting a recheck:** {names}."
     ir.async_create_issue(
         hass,
         DOMAIN,
         ISSUE_ID,
-        is_fixable=False,
+        is_fixable=True,
         is_persistent=False,
         severity=ir.IssueSeverity.WARNING,
-        translation_key="integrations_affected",
+        data=members,
+        translation_key="integrations_affected_incomplete" if unverified or any(
+            group.get("when") == "unscheduled" for group in remaining
+        ) else "integrations_affected",
         translation_placeholders={
-            "count": str(len(everything)),
+            "count": str(len(members)),
             "noun": noun,
-            "verb": "uses" if len(everything) == 1 else "use",
+            "verb": "uses" if len(members) == 1 else "use",
             "earliest": first["release"] if first else "a future release",
             "earliest_due": first["due"] if first else "",
             "schedule": format_schedule(schedule, only=everything),
+            "resolution_summary": resolutions,
             "window": str(report.get("alert_window_days") or 0),
             "board_url": LEARN_MORE_URL,
         },
         learn_more_url=LEARN_MORE_URL,
     )
+
+
+class _BaseRadarRepairFlow(RepairsFlow):
+    """Shared suppression and rescan helpers for Breakage Radar repair flows."""
+
+    def __init__(self, data: dict[str, Any] | None) -> None:
+        self._data = data or {}
+
+    def _entry_and_coordinator(self) -> tuple[Any, Any]:
+        entries = self.hass.config_entries.async_entries(DOMAIN)
+        entry = entries[0] if entries else None
+        coordinator = (
+            self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            if entry is not None
+            else None
+        )
+        return entry, coordinator
+
+    def _issue_placeholders(self) -> dict[str, str]:
+        if (registry := getattr(ir, "async_get", lambda _: None)(self.hass)) is not None:
+            issue = registry.async_get_issue(DOMAIN, self.issue_id)
+            if issue is not None:
+                return dict(issue.translation_placeholders or {})
+        return {}
+
+    def _apply_actions(
+        self,
+        entry: Any,
+        coordinator: Any,
+        *,
+        ignore: list[str],
+        snooze: list[str],
+        snooze_days: int,
+        rescan: bool,
+    ) -> None:
+        if (ignore or snooze) and entry is not None:
+            options = apply_suppression_options(
+                entry.options,
+                ignore=ignore,
+                snooze=snooze,
+                snooze_days=snooze_days,
+            )
+            # Updating options triggers the entry reload listener, which
+            # rebuilds Repairs with only the remaining warnings.
+            self.hass.config_entries.async_update_entry(entry, options=options)
+        if rescan and coordinator is not None:
+            self.hass.async_create_task(coordinator.async_request_scan())
+
+    @staticmethod
+    def _snooze_days_selector() -> SelectSelector:
+        return SelectSelector(
+            SelectSelectorConfig(
+                options=[str(days) for days in SNOOZE_DAYS_CHOICES],
+                mode=SelectSelectorMode.DROPDOWN,
+                translation_key=CONF_SNOOZE_DAYS,
+            )
+        )
+
+
+    async def _run_init_step(
+        self,
+        user_input: dict[str, Any] | None,
+        *,
+        extract_actions: Any,
+        build_placeholders: Any,
+        build_schema: Any,
+    ) -> dict[str, Any]:
+        entry, coordinator = self._entry_and_coordinator()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            ignore, snooze, rescan = extract_actions(user_input)
+            if not ignore and not snooze and not rescan:
+                errors["base"] = "no_action_selected"
+            else:
+                self._apply_actions(
+                    entry,
+                    coordinator,
+                    ignore=ignore,
+                    snooze=snooze,
+                    snooze_days=int(user_input.get(CONF_SNOOZE_DAYS, SNOOZE_DAYS_DEFAULT)),
+                    rescan=rescan,
+                )
+                return self.async_create_entry(data={})
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=build_schema(coordinator),
+            description_placeholders=build_placeholders(coordinator),
+            errors=errors,
+        )
+
+
+class ManageWarningsRepairFlow(_BaseRadarRepairFlow):
+    """Let users ignore, snooze, or rescan directly from the summary Repair."""
+
+    def _open_items(self, coordinator: Any) -> list[str]:
+        names = {
+            key.split(":", 1)[1]
+            for key in self._data
+            if ":" in key
+        }
+        if not names and coordinator is not None:
+            report = getattr(coordinator, "data", None) or {}
+            names.update(report.get("summarised_domains") or ())
+            names.update(report.get("summarised_cards") or ())
+        return sorted(names)
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Manage the open warnings listed in the summary Repair."""
+        def _extract(inp: dict[str, Any]) -> tuple[list[str], list[str], bool]:
+            return (
+                list(inp.get("ignore_domains") or ()),
+                list(inp.get(CONF_SNOOZE_DOMAINS) or ()),
+                bool(inp.get("rescan")),
+            )
+
+        def _schema(coordinator: Any) -> vol.Schema:
+            options_list = self._open_items(coordinator)
+            return vol.Schema(
+                {
+                    vol.Optional("ignore_domains", default=[]): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options_list,
+                            multiple=True,
+                            mode=SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(CONF_SNOOZE_DOMAINS, default=[]): SelectSelector(
+                        SelectSelectorConfig(
+                            options=options_list,
+                            multiple=True,
+                            mode=SelectSelectorMode.DROPDOWN,
+                        )
+                    ),
+                    vol.Optional(CONF_SNOOZE_DAYS, default=str(SNOOZE_DAYS_DEFAULT)): self._snooze_days_selector(),
+                    vol.Optional("rescan", default=False): bool,
+                }
+            )
+
+        return await self._run_init_step(
+            user_input,
+            extract_actions=_extract,
+            build_placeholders=lambda _coord: self._issue_placeholders(),
+            build_schema=_schema,
+        )
+
+
+class ComponentWarningRepairFlow(_BaseRadarRepairFlow):
+    """Let users snooze, ignore, rescan, or copy an issue draft from an alert Repair."""
+
+    def __init__(self, issue_id: str, data: dict[str, Any] | None) -> None:
+        super().__init__(data)
+        self._target_issue_id = issue_id
+
+    def _target_identity(self) -> tuple[str, str]:
+        if name := str(self._data.get("domain") or ""):
+            return name, str(self._data.get("kind") or "integration")
+        issue_id = self.issue_id or self._target_issue_id
+        for prefix, kind in (
+            (BROKEN_CARD_PREFIX, "card"),
+            (IMMINENT_CARD_PREFIX, "card"),
+            (BROKEN_ISSUE_PREFIX, "integration"),
+            (IMMINENT_ISSUE_PREFIX, "integration"),
+        ):
+            if issue_id.startswith(prefix):
+                return issue_id[len(prefix) :], kind
+        return "", "integration"
+
+    async def async_step_init(
+        self, user_input: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Manage an individual broken or imminent Repair."""
+        domain, kind = self._target_identity()
+
+        def _extract(inp: dict[str, Any]) -> tuple[list[str], list[str], bool]:
+            action = str(inp.get("action") or "").strip()
+            rescan = bool(inp.get("rescan")) or action == "rescan"
+            ignore = [domain] if action == "ignore" and domain else []
+            snooze = [domain] if action == "snooze" and domain else []
+            return ignore, snooze, rescan
+
+        def _placeholders(coordinator: Any) -> dict[str, str]:
+            placeholders = self._issue_placeholders()
+            if "issue_draft" not in placeholders:
+                report = getattr(coordinator, "data", None) or {}
+                release = str(self._data.get("release") or placeholders.get("release") or "")
+                link = (
+                    (report.get("card_links") or {}) if kind == "card" else (report.get("links") or {})
+                ).get(domain, {})
+                placeholders["issue_draft"] = build_issue_draft(report, domain, kind, release, link)
+            return placeholders
+
+        def _schema(_coordinator: Any) -> vol.Schema:
+            return vol.Schema(
+                {
+                    vol.Optional("action"): SelectSelector(
+                        SelectSelectorConfig(
+                            options=list(COMPONENT_ACTION_OPTIONS),
+                            mode=SelectSelectorMode.DROPDOWN,
+                            translation_key="component_repair_action",
+                        )
+                    ),
+                    vol.Optional(CONF_SNOOZE_DAYS, default=str(SNOOZE_DAYS_DEFAULT)): self._snooze_days_selector(),
+                    vol.Optional("rescan", default=False): bool,
+                }
+            )
+
+        return await self._run_init_step(
+            user_input,
+            extract_actions=_extract,
+            build_placeholders=_placeholders,
+            build_schema=_schema,
+        )
+
+
+async def async_create_fix_flow(
+    hass: HomeAssistant,
+    issue_id: str,
+    data: dict[str, str | int | float | None] | None,
+) -> RepairsFlow:
+    """Create a repair flow for a Breakage Radar summary or alert issue."""
+    if issue_id == ISSUE_ID:
+        return ManageWarningsRepairFlow(data)
+    if issue_id.startswith(INDIVIDUAL_ISSUE_PREFIXES):
+        return ComponentWarningRepairFlow(issue_id, data)
+    raise NotImplementedError(f"No repair flow for issue {issue_id}")

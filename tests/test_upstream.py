@@ -370,7 +370,7 @@ def _look_up():
     )
 
 
-def _repository(monkeypatch, issue, *, issues_enabled, search):
+def _repository(monkeypatch, issue, *, issues_enabled, search, pr_search=None):
     """A repository whose search answers ``search`` and whose issue 41 answers
     ``issue``, either the payload the API returns or the error it raises."""
     monkeypatch.setattr("tools.upstream.time.sleep", lambda _seconds: None)
@@ -379,6 +379,7 @@ def _repository(monkeypatch, issue, *, issues_enabled, search):
         lambda *a, **k: {"archived": False, "issues_enabled": issues_enabled},
     )
     monkeypatch.setattr("tools.upstream.find_report", search)
+    monkeypatch.setattr("tools.upstream.find_fix_pr", pr_search or (lambda *a, **k: None))
 
     def api(path, **kwargs):
         assert path == "/repos/a/one/issues/41", path
@@ -389,22 +390,25 @@ def _repository(monkeypatch, issue, *, issues_enabled, search):
     monkeypatch.setattr("tools.upstream._api", api)
 
 
-def _searched(monkeypatch, issue, found=None):
+def _searched(monkeypatch, issue, found=None, found_pr=None):
     """A repository that takes issues, ``found`` as the search's best hit, and
     ``issue`` as the answer to asking for the known report by number."""
-    _repository(monkeypatch, issue, issues_enabled=True, search=lambda *a, **k: found)
+    _repository(
+        monkeypatch,
+        issue,
+        issues_enabled=True,
+        search=lambda *a, **k: found,
+        pr_search=lambda *a, **k: found_pr,
+    )
 
 
 def _search_found_nothing(monkeypatch, issue):
     _searched(monkeypatch, issue)
 
 
-def _search_errored(monkeypatch, slept):
+def _search_errored(monkeypatch, slept, issue=None):
+    _searched(monkeypatch, issue if issue is not None else _http_error(502, {}))
     monkeypatch.setattr("tools.upstream.time.sleep", slept.append)
-    monkeypatch.setattr(
-        "tools.upstream.repo_facts",
-        lambda *a, **k: {"archived": False, "issues_enabled": True},
-    )
 
     def failing_search(*args, **kwargs):
         raise _http_error(502, {})
@@ -434,6 +438,14 @@ def test_a_search_that_fails_keeps_what_the_repository_itself_answered(monkeypat
     assert facts["report"] == ON_FILE
 
 
+def test_issue_state_can_update_during_a_search_outage(monkeypatch):
+    _search_errored(monkeypatch, [], _still_served(state="closed", state_reason="completed"))
+    facts = _look_up()
+    assert facts["searched"] is False
+    assert facts["report"]["state"] == "closed"
+    assert facts["report"]["state_reason"] == "completed"
+
+
 def test_a_report_the_search_missed_is_asked_for_by_number(monkeypatch):
     """The search answers with its own top ten. An issue falling out of that
     is not the issue being gone, and emptying the "already reported" column
@@ -452,6 +464,25 @@ def test_a_report_the_search_missed_is_asked_for_by_number(monkeypatch):
     facts = _look_up()
     assert facts["report"]["state"] == "closed"
     assert facts["report"]["reactions"] == 9
+
+
+@pytest.mark.parametrize("fresh_state", ["open", "closed"])
+def test_a_known_search_hit_is_refreshed_when_search_state_lags(monkeypatch, fresh_state):
+    cached = {
+        **ON_FILE,
+        "state": "closed" if fresh_state == "open" else "open",
+        "state_reason": "completed",
+    }
+    _searched(monkeypatch, _still_served(state=fresh_state, state_reason="not_planned"), found=cached)
+    report = _look_up()["report"]
+    assert report["state"] == fresh_state
+    assert report.get("state_reason") == ("not_planned" if fresh_state == "closed" else None)
+
+
+def test_failed_confirmation_does_not_replace_last_known_issue_state(monkeypatch):
+    stale_hit = {**ON_FILE, "state": "closed", "state_reason": "completed"}
+    _searched(monkeypatch, _http_error(502, {}), found=stale_hit)
+    assert _look_up()["report"] == ON_FILE
 
 
 def test_a_report_transferred_to_another_repository_is_not_kept(monkeypatch):
@@ -500,6 +531,7 @@ def test_a_renamed_repository_is_searched_under_its_new_name(monkeypatch):
     not nothing, so a renamed one could never pick up a report. Measured on
     facebook/jest, which is jestjs/jest now."""
     asked: list[str] = []
+    pr_asked: list[str] = []
     monkeypatch.setattr("tools.upstream.time.sleep", lambda _seconds: None)
     monkeypatch.setattr(
         "tools.upstream.repo_facts",
@@ -514,9 +546,15 @@ def test_a_renamed_repository_is_searched_under_its_new_name(monkeypatch):
         asked.append(full_name)
         return None
 
+    def pr_search(full_name, *args, **kwargs):
+        pr_asked.append(full_name)
+        return None
+
     monkeypatch.setattr("tools.upstream.find_report", search)
+    monkeypatch.setattr("tools.upstream.find_fix_pr", pr_search)
     look_up("a/one", "setup_scanner", current_version=NOW, token="x")
     assert asked == ["a/one-renamed"]
+    assert pr_asked == ["a/one-renamed"]
 
 
 def test_a_report_transferred_onto_the_same_number_is_not_kept(monkeypatch):

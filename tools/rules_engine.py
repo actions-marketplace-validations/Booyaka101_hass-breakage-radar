@@ -4,11 +4,14 @@ A *rule* says "this piece of Python stops working in Home Assistant release X".
 A *matcher* is the machine-checkable half of a rule.  :func:`match_source` runs
 every matcher over one parsed file and yields findings.
 
-Twelve matcher types cover every deprecation Breakage Radar currently ships:
+Twelve matcher types cover every deprecation Breakage Radar currently ships,
+plus JavaScript and manifest requirement checks:
 
 ``moduledef``          a module-level ``def``/``async def`` with one of ``names``
 ``classbase``          a ``class`` whose base list mentions one of ``bases``
 ``attr``               a property or ``_attr_`` assignment named in ``names``
+``entity_member``      a class member in ``names`` on a subclass of an exact
+                       imported base, unless it also provides a replacement
 ``attr_access``        reading ``something.<name>`` for a name in ``names``
 ``attr_access_typed``  ``attr_access`` restricted to receivers proved, by
                        single-file inference, to hold an object from the
@@ -37,6 +40,10 @@ Twelve matcher types cover every deprecation Breakage Radar currently ships:
                        for the device-registry WebSocket API, which breaks
                        Lovelace cards rather than Python integrations. Handled
                        by :func:`match_js_source`, never by :func:`match_source`
+``manifest_requirement``
+                       a conflicting Python package pin in ``manifest.json``
+                       ``requirements`` against Core ``package_constraints.txt``.
+                       Handled by :func:`match_manifest_source`
 
 Every matcher may additionally be constrained with ``files`` (a list of exact
 basenames, e.g. ``["device_tracker.py"]``), ``attr`` matchers with
@@ -56,16 +63,22 @@ installed code. ``tests/test_local_scan.py`` asserts the two copies never drift.
 from __future__ import annotations
 
 import ast
+import base64
+import binascii
+import json
+import posixpath
 import re
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any, Collection, Iterable, Iterator
+from typing import Any
 
 MATCHER_TYPES = frozenset(
     {
         "moduledef",
         "classbase",
         "attr",
+        "entity_member",
         "attr_access",
         "attr_access_typed",
         "container_use",
@@ -74,15 +87,17 @@ MATCHER_TYPES = frozenset(
         "call_missing_kwarg",
         "call_missing_arg_key",
         "call_hass_argument",
+        "import",
         "import_from",
         "js",
+        "manifest_requirement",
     }
 )
 
 #: Bumped whenever matching semantics change. It is folded into the crawl's
 #: rules hash, so an engine change forces a rescan instead of leaving stale
 #: findings that the current engine would no longer produce.
-ENGINE_VERSION = 10
+ENGINE_VERSION = 24
 
 VERSION_RE = re.compile(r"^\d{4}\.\d+(?:\.\d+)?$")
 
@@ -115,6 +130,10 @@ class Rule:
     def matchable(self) -> bool:
         return bool(self.match) and self.match.get("type") in MATCHER_TYPES
 
+    @property
+    def minified_safe(self) -> bool:
+        return bool(self.match and self.match.get("minified_safe"))
+
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "id": self.id,
@@ -138,7 +157,7 @@ class Rule:
         return payload
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "Rule":
+    def from_dict(cls, payload: dict[str, Any]) -> Rule:
         return cls(
             id=payload["id"],
             kind=payload.get("kind", "call"),
@@ -163,6 +182,7 @@ class Finding:
     line: int
     confidence: str
     symbol: str = ""
+    uncertainty: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -171,6 +191,7 @@ class Finding:
             "file": self.file,
             "line": self.line,
             "confidence": self.confidence,
+            **({"uncertainty": self.uncertainty} if self.uncertainty else {}),
         }
 
 
@@ -316,16 +337,28 @@ def _dotted(node: ast.expr) -> str | None:
     """``a.b.c`` -> ``"a.b.c"``; anything dynamic -> ``None``."""
     parts: list[str] = []
     current: ast.expr = node
-    while isinstance(current, ast.Attribute):
-        parts.append(current.attr)
-        current = current.value
+    while True:
+        if isinstance(current, ast.Attribute):
+            parts.append(current.attr)
+            current = current.value
+        elif isinstance(current, ast.NamedExpr):
+            current = current.target
+        else:
+            break
     if not isinstance(current, ast.Name):
         return None
     parts.append(current.id)
     return ".".join(reversed(parts))
 
 
-def build_import_map(tree: ast.Module) -> dict[str, str]:
+def resolve_imported_name(node: ast.expr, bindings: dict[str, str]) -> str | None:
+    if (dotted := _dotted(node)) is None:
+        return None
+    head, dot, tail = dotted.partition(".")
+    return f"{bindings[head]}{dot}{tail}" if head in bindings else None
+
+
+def build_import_map(tree: ast.Module, *, top_level: bool = False) -> dict[str, str]:
     """Map every locally bound name to the dotted path it refers to.
 
     ``from homeassistant.helpers.entity import async_generate_entity_id``
@@ -336,9 +369,33 @@ def build_import_map(tree: ast.Module) -> dict[str, str]:
     This is what lets a rule distinguish ``entity_registry.async_generate_entity_id``
     (deprecated in 2027.2) from ``entity.async_generate_entity_id`` (not
     deprecated) -- two different functions that share a name.
+
+    ``top_level`` limits the map to module imports and discards bindings that
+    later statements can replace. Use it when proving a module's exports.
     """
+    if not top_level:
+        return _import_bindings(ast.walk(tree))
     bindings: dict[str, str] = {}
-    for node in ast.walk(tree):
+    def resolve(expr: ast.expr) -> str | None:
+        return resolve_imported_name(expr, bindings)
+
+    for stmt in _runtime_statements(tree.body, resolve):
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            bindings.update(_import_bindings([stmt]))
+        else:
+            names = (
+                _namespace_changes(stmt)
+                if isinstance(stmt, (*_CONDITIONAL_SCOPE, ast.Delete, ast.AugAssign))
+                else _class_namespace_names(stmt)
+            )
+            for name in names:
+                bindings.pop(name, None)
+    return bindings
+
+
+def _import_bindings(nodes: Iterable[ast.AST]) -> dict[str, str]:
+    bindings: dict[str, str] = {}
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.asname:
@@ -359,11 +416,10 @@ def build_import_map(tree: ast.Module) -> dict[str, str]:
     return bindings
 
 
-def _resolve_call_module(
-    node: ast.Call, symbol: str, imports: dict[str, str]
+def _resolve_callable_module(
+    func: ast.expr, symbol: str, imports: dict[str, str]
 ) -> str | None:
-    """Fully-qualified path of the thing being called, or ``None`` if dynamic."""
-    func = node.func
+    """Fully-qualified path of a callable expression, or ``None`` if dynamic."""
     if isinstance(func, ast.Name):
         return imports.get(func.id)
     if isinstance(func, ast.Attribute):
@@ -379,16 +435,26 @@ def _resolve_call_module(
     return None
 
 
-def _module_allowed(
-    matcher: dict[str, Any], node: ast.Call, symbol: str, imports: dict[str, str]
+def _resolve_call_module(
+    node: ast.Call, symbol: str, imports: dict[str, str]
+) -> str | None:
+    """Fully-qualified path of the thing being called, or ``None`` if dynamic."""
+    return _resolve_callable_module(node.func, symbol, imports)
+
+
+def _callable_module_allowed(
+    matcher: dict[str, Any],
+    func: ast.expr,
+    symbol: str,
+    imports: dict[str, str],
 ) -> bool:
-    """Enforce a matcher's optional ``modules`` constraint."""
+    """Enforce a matcher's optional ``modules`` constraint for a callable."""
     modules = matcher.get("modules")
     if not modules:
         return True
-    resolved = _resolve_call_module(node, symbol, imports)
+    resolved = _resolve_callable_module(func, symbol, imports)
     if resolved is None:
-        if isinstance(node.func, ast.Name):
+        if isinstance(func, ast.Name):
             # A bare ``foo(...)`` that is not imported from the deprecated
             # module is a local definition or a relative import: not our symbol.
             return False
@@ -398,6 +464,13 @@ def _module_allowed(
     return any(
         resolved == f"{module}.{symbol}" or resolved == module for module in modules
     )
+
+
+def _module_allowed(
+    matcher: dict[str, Any], node: ast.Call, symbol: str, imports: dict[str, str]
+) -> bool:
+    """Enforce a matcher's optional ``modules`` constraint."""
+    return _callable_module_allowed(matcher, node.func, symbol, imports)
 
 
 def _iter_classes(tree: ast.Module) -> Iterator[ast.ClassDef]:
@@ -432,22 +505,109 @@ def decorated_as_property(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
 
 def _match_moduledef(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.stmt, str]]:
     names = set(matcher.get("names", ()))
     for node in tree.body:  # direct children only -> never a method
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             if node.name in names:
-                yield node.lineno, node.name
+                yield node, node.name
+
+
+_ICLOUD3_YAML_NOTICE = tuple(
+    ast.dump(statement)
+    for statement in ast.parse(
+        "Gb.ha_config_platform_stmt = True if config.get('platform') == 'icloud3' else False\n"
+        "return True\n"
+    ).body
+)
+_ICLOUD3_ENTITY_CALLBACK = ast.dump(
+    ast.parse("Gb.async_add_entities_device_tracker = async_add_entities").body[0]
+)
+
+
+def _single_plain_async_def(
+    tree: ast.Module, name: str, args: tuple[str, ...]
+) -> ast.AsyncFunctionDef | None:
+    definitions = [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    ]
+    if len(definitions) != 1:
+        return None
+    node = definitions[0]
+    if (
+        not isinstance(node, ast.AsyncFunctionDef)
+        or node.decorator_list
+        or node.args.posonlyargs
+        or node.args.kwonlyargs
+        or node.args.vararg
+        or node.args.kwarg
+        or tuple(arg.arg for arg in node.args.args) != args
+    ):
+        return None
+    return node
+
+
+def _icloud3_yaml_notice_line(tree: ast.Module) -> int | None:
+    """Recognize the audited v3.8.0 YAML notice, not arbitrary dual-mode trackers."""
+    entry = _single_plain_async_def(tree, "async_setup_entry", ("hass", "entry", "async_add_entities"))
+    notice = _single_plain_async_def(
+        tree, "async_setup_scanner", ("hass", "config", "see", "discovery_info")
+    )
+    imports = _import_bindings(tree.body)
+    if (
+        entry is None
+        or notice is None
+        or imports.get("Gb") != ".global_variables.GlobalVariables"
+        or imports.get("TrackerEntity") != "homeassistant.components.device_tracker.TrackerEntity"
+        or not any(
+            isinstance(node, ast.ClassDef)
+            and any(isinstance(base, ast.Name) and base.id == "TrackerEntity" for base in node.bases)
+            for node in tree.body
+        )
+    ):
+        return None
+    body = notice.body[1:] if ast.get_docstring(notice) is not None else notice.body
+    if tuple(map(ast.dump, body)) != _ICLOUD3_YAML_NOTICE:
+        return None
+    for statement in entry.body:
+        if isinstance(statement, (ast.Return, ast.Raise)):
+            break
+        if ast.dump(statement) == _ICLOUD3_ENTITY_CALLBACK:
+            return notice.lineno
+    return None
 
 
 def _match_classbase(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
-    wanted = set(matcher.get("bases", ()))
+) -> Iterator[tuple[ast.ClassDef, str]]:
+    wanted = sorted(set(matcher.get("bases", ())))
+    modules = set(matcher.get("modules", ()))
     for node in _iter_classes(tree):
-        hit = base_names(node, imports) & wanted
-        if hit:
-            yield node.lineno, sorted(hit)[0]
+        if not modules:
+            hit = base_names(node, imports) & set(wanted)
+            if hit:
+                yield node, sorted(hit)[0]
+            continue
+        for base in node.bases:
+            target = base.value if isinstance(base, ast.Subscript) else base
+            resolved = resolve_imported_name(target, imports)
+            if resolved is None:
+                continue
+            hit_name = next(
+                (
+                    name
+                    for name in wanted
+                    if any(
+                        resolved == f"{module}.{name}" or resolved == module
+                        for module in modules
+                    )
+                ),
+                None,
+            )
+            if hit_name is not None:
+                yield node, hit_name
+                break
 
 
 def _inherited_bases(tree: ast.Module, imports: dict[str, str]) -> dict[str, set[str]]:
@@ -467,8 +627,9 @@ def _inherited_bases(tree: ast.Module, imports: dict[str, str]) -> dict[str, set
 
 def _match_attr(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.stmt, str]]:
     names = set(matcher.get("names", ()))
+    methods = set(matcher.get("methods", ()))
     attr_names = {f"_attr_{name}" for name in names}
     required_bases = set(matcher.get("in_class_base", ()))
     inherited = _inherited_bases(tree, imports) if required_bases else {}
@@ -476,19 +637,30 @@ def _match_attr(
     for node in _iter_classes(tree):
         if required_bases and not (inherited.get(node.name, set()) & required_bases):
             continue
+        body_defs = {
+            id(stmt)
+            for stmt in node.body
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
         for child in ast.walk(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if child.name in names and decorated_as_property(child):
-                    yield child.lineno, child.name
+                    yield child, child.name
+                elif (
+                    id(child) in body_defs
+                    and child.name in methods
+                    and not decorated_as_property(child)
+                ):
+                    yield child, child.name
             elif isinstance(child, ast.Assign):
                 for target in child.targets:
                     name = _assign_target_name(target)
                     if name and name in attr_names:
-                        yield child.lineno, name
+                        yield child, name
             elif isinstance(child, ast.AnnAssign):
                 name = _assign_target_name(child.target)
                 if name and name in attr_names:
-                    yield child.lineno, name
+                    yield child, name
 
 
 def _assign_target_name(target: ast.expr) -> str | None:
@@ -497,6 +669,350 @@ def _assign_target_name(target: ast.expr) -> str | None:
     if isinstance(target, ast.Attribute):
         return target.attr
     return None
+
+
+def _class_namespace_names(node: ast.stmt) -> Iterator[str]:
+    """Names bound by a direct statement, not annotations or instance writes."""
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        yield node.name
+    elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            yield from _bound_target_names(target)
+    elif isinstance(node, ast.AugAssign):
+        yield from _bound_target_names(node.target)
+    elif isinstance(node, ast.TypeAlias):
+        yield node.name.id
+    elif isinstance(node, (ast.Import, ast.ImportFrom)):
+        for alias in node.names:
+            if alias.name != "*":
+                yield alias.asname or alias.name.partition(".")[0]
+
+
+def _bound_target_names(target: ast.expr) -> Iterator[str]:
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for item in target.elts:
+            yield from _bound_target_names(item)
+    elif isinstance(target, ast.Starred):
+        yield from _bound_target_names(target.value)
+
+
+def _namespace_changes(node: ast.AST) -> Iterator[str]:
+    """Bindings possibly changed by a conditional statement in this scope."""
+    pending = [node]
+    while pending:
+        child = pending.pop()
+        if isinstance(child, ast.stmt):
+            yield from _class_namespace_names(child)
+        if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        if isinstance(child, (ast.For, ast.AsyncFor, ast.NamedExpr, ast.AugAssign)):
+            yield from _bound_target_names(child.target)
+        elif isinstance(child, ast.Delete):
+            for target in child.targets:
+                yield from _bound_target_names(target)
+        elif isinstance(child, ast.withitem) and child.optional_vars:
+            yield from _bound_target_names(child.optional_vars)
+        elif isinstance(child, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and child.name:
+            yield child.name
+        elif isinstance(child, ast.MatchMapping) and child.rest:
+            yield child.rest
+        pending.extend(ast.iter_child_nodes(child))
+
+
+_CONDITIONAL_SCOPE = (
+    ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.Match
+)
+
+
+def _runtime_statements(
+    statements: list[ast.stmt], resolve: Callable[[ast.expr], object],
+) -> Iterator[ast.stmt]:
+    """Flatten only branches with a provable runtime truth value."""
+    for stmt in statements:
+        if isinstance(stmt, ast.If):
+            test = stmt.test
+            negate = False
+            while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                negate = not negate
+                test = test.operand
+            if isinstance(test, ast.Constant) and isinstance(test.value, bool):
+                test_value = test.value
+            elif resolve(test) == "typing.TYPE_CHECKING":
+                test_value = False
+            else:
+                yield stmt
+                continue
+            yield from _runtime_statements(stmt.body if test_value != negate else stmt.orelse, resolve)
+        else:
+            yield stmt
+
+
+@dataclass(eq=False)
+class _EntityClass:
+    path: str
+    bases: tuple[_EntityRef, ...]
+    members: dict[str, int]
+    uncertain: set[str]
+    generic: bool
+    custom_subscription: bool
+
+
+@dataclass(frozen=True)
+class _EntitySubscription:
+    origin: _EntityClass | str
+
+
+type _EntityRef = _EntityClass | _EntitySubscription | str
+_GENERIC_BASE = "typing.Generic"
+
+
+class _EntityMemberScan:
+    """Project class bindings, without retaining trees or importing user code."""
+
+    def __init__(self, rules: list[Rule]) -> None:
+        self.rules = [
+            rule for rule in rules
+            if (match := rule.match)
+            and match.get("type") == "entity_member"
+            and all(match.get(key) for key in ("names", "native_names", "bases"))
+        ]
+        self.aliases = {
+            base: m["bases"][0] for r in self.rules if (m := r.match) for base in m["bases"]
+        }
+        self.names = {
+            name for r in self.rules if (m := r.match)
+            for name in (*m["names"], *m["native_names"])
+        }
+        self.classes: list[_EntityClass] = []
+        self.modules: dict[str, dict[str, _EntityRef]] = {}
+
+    def collect(self, path: str, tree: ast.Module) -> None:
+        parts = PurePosixPath(path).with_suffix("").parts
+        package = parts[:-1]
+        module = ".".join(package if parts[-1:] == ("__init__",) else parts)
+        bindings: dict[str, _EntityRef] = {}
+
+        def resolve(expr: ast.expr) -> _EntityRef | None:
+            if isinstance(expr, ast.Subscript) and not isinstance(expr.value, ast.Subscript):
+                origin = resolve(expr.value)
+                if isinstance(origin, (_EntityClass, str)):
+                    return _EntitySubscription(origin)
+                return None
+            if (dotted := _dotted(expr)) is None:
+                return None
+            head, dot, tail = dotted.partition(".")
+            bound = bindings.get(head)
+            if dot:
+                return f"{bound}.{tail}" if isinstance(bound, str) else None
+            return bound
+
+        for node in _runtime_statements(tree.body, resolve):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                if node.level > len(package):
+                    continue
+                prefix = ".".join(package[: len(package) - node.level + 1])
+                parent = f"{prefix}.{node.module}" if node.module else prefix
+                bindings.update(
+                    (a.asname or a.name, f"{parent}.{a.name}")
+                    for a in node.names if a.name != "*"
+                )
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                bindings.update(_import_bindings([node]))
+            elif isinstance(node, ast.ClassDef):
+                bases = tuple(
+                    resolve(base) or f"?{path}:{node.lineno}:{i}"
+                    for i, base in enumerate(node.bases)
+                    if not (isinstance(base, ast.Name) and base.id == "object" and "object" not in bindings)
+                )
+                standard_generic = _EntitySubscription(_GENERIC_BASE) in bases
+                if node.type_params and not standard_generic:
+                    bases += (_GENERIC_BASE,)
+                members: dict[str, int] = {}
+                uncertain: set[str] = set()
+                class_imports = {name: value for name, value in bindings.items() if isinstance(value, str)}
+                special = "__class_getitem__"
+                custom_subscription = bool(node.decorator_list) or any(
+                    kw.arg in {"metaclass", None} for kw in node.keywords
+                )
+
+                def resolve_class_import(expr: ast.expr, class_imports=class_imports) -> str | None:
+                    return resolve_imported_name(expr, class_imports)
+
+                for stmt in _runtime_statements(node.body, resolve_class_import):
+                    for name in _class_namespace_names(stmt):
+                        class_imports.pop(name, None)
+                        custom_subscription |= name == special
+                        if name in self.names:
+                            members[name] = stmt.lineno
+                            uncertain.discard(name)
+                    if isinstance(stmt, ast.Delete):
+                        for target in stmt.targets:
+                            for name in _bound_target_names(target):
+                                members.pop(name, None)
+                                uncertain.discard(name)
+                                class_imports.pop(name, None)
+                    elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                        class_imports.update(_import_bindings([stmt]))
+                    elif isinstance(stmt, _CONDITIONAL_SCOPE):
+                        changed = set(_namespace_changes(stmt))
+                        uncertain.update(self.names.intersection(changed))
+                        custom_subscription |= special in changed
+                        for name in changed:
+                            class_imports.pop(name, None)
+                cls = _EntityClass(
+                    path, bases, members, uncertain, bool(node.type_params) or standard_generic, custom_subscription,
+                )
+                self.classes.append(cls)
+                # Core sees the class before decorators run, but a decorator
+                # can replace the object subsequently exported under that name.
+                if node.decorator_list:
+                    bindings.pop(node.name, None)
+                else:
+                    bindings[node.name] = cls
+            else:
+                value = node.value if isinstance(node, (ast.Assign, ast.AnnAssign)) else None
+                alias = resolve(value) if value is not None else None
+                for name in _class_namespace_names(node):
+                    if alias is None:
+                        bindings.pop(name, None)
+                    else:
+                        bindings[name] = alias
+                if isinstance(node, ast.Delete):
+                    for target in node.targets:
+                        for name in _bound_target_names(target):
+                            bindings.pop(name, None)
+                elif isinstance(node, _CONDITIONAL_SCOPE):
+                    for name in _namespace_changes(node):
+                        bindings.pop(name, None)
+        # A module and package can map to the same dotted name. Do not select
+        # one based on traversal order.
+        self.modules[module] = {} if module in self.modules else bindings
+
+    def findings(self) -> list[Finding]:
+        def resolve(ref: _EntityRef) -> _EntityClass | str:
+            visiting: set[str] = set()
+            while isinstance(ref, str) and ref not in visiting:
+                if ref in self.aliases:
+                    return self.aliases[ref]
+                visiting.add(ref)
+                module, _, name = ref.rpartition(".")
+                target = self.modules.get(module, {}).get(name)
+                if target is None:
+                    break
+                ref = target
+            if isinstance(ref, _EntitySubscription):
+                origin = resolve(ref.origin)
+                if origin == _GENERIC_BASE:
+                    return _GENERIC_BASE
+                if isinstance(origin, _EntityClass) and origin.generic:
+                    parents = lineage(origin)
+                    if parents and all(
+                        not node.custom_subscription if isinstance(node, _EntityClass)
+                        else node in self.aliases or node == _GENERIC_BASE
+                        for node in parents
+                    ):
+                        return origin
+                return f"?subscription:{id(ref)}"
+            return ref
+
+        cache: dict[_EntityClass, tuple[_EntityClass | str, ...]] = {}
+
+        def lineage(cls: _EntityClass) -> tuple[_EntityClass | str, ...]:
+            if cls in cache:
+                return cache[cls]
+            cache[cls] = ()  # An import or inheritance cycle proves nothing.
+            bases = [resolve(base) for base in cls.bases]
+            if len(set(bases)) != len(bases):
+                return ()
+            parents = [lineage(b) if isinstance(b, _EntityClass) else (b,) for b in bases]
+            if not all(parents):
+                return ()
+            # C3, the same ordering Python uses for multiple inheritance.
+            chains = [list(chain) for chain in (*parents, bases) if chain]
+            order: list[_EntityClass | str] = [cls]
+            while chains:
+                head = next(
+                    (chain[0] for chain in chains if not any(chain[0] in other[1:] for other in chains)),
+                    None,
+                )
+                if head is None:
+                    return ()
+                order.append(head)
+                for chain in chains:
+                    if chain[0] == head:
+                        chain.pop(0)
+                chains = [chain for chain in chains if chain]
+            cache[cls] = tuple(order)
+            return cache[cls]
+
+        def proven_providers(
+            order: tuple[_EntityClass | str, ...], cls: _EntityClass
+        ) -> set[_EntityClass]:
+            opaque = {item for item in order if isinstance(item, str)} - self.aliases.keys() - {_GENERIC_BASE}
+            if not opaque:
+                return {item for item in order if isinstance(item, _EntityClass)}
+
+            # An unknown base may inherit the same mixin and move it back in
+            # the real C3 order. Only explicit ordering constraints survive
+            # adding those unknown edges.
+            before: dict[_EntityClass | str, set[_EntityClass | str]] = {}
+            for item in order:
+                if isinstance(item, _EntityClass):
+                    chain = (item, *(resolve(base) for base in item.bases))
+                    for left, right in zip(chain, chain[1:], strict=False):
+                        before.setdefault(right, set()).add(left)
+
+            sure = set(order)
+            for base in opaque:
+                precedes: set[_EntityClass | str] = set()
+                pending = list(before.get(base, ()))
+                while pending:
+                    node = pending.pop()
+                    if node not in precedes:
+                        precedes.add(node)
+                        pending.extend(before.get(node, ()))
+                sure.intersection_update(precedes)
+            return {cls} | {item for item in sure if isinstance(item, _EntityClass)}
+
+        results: dict[tuple[str, str, int], Finding] = {}
+        for cls in self.classes:
+            try:
+                order = lineage(cls)
+            except RecursionError:  # Unusually deep or malformed inheritance.
+                continue
+            providers = None
+            for rule in self.rules:
+                match = rule.match
+                base = match["bases"][0]
+                if base not in order:
+                    continue
+                for name in match["names"]:
+                    for provider in order:
+                        if isinstance(provider, str):
+                            if provider == _GENERIC_BASE:
+                                continue
+                            # The core descriptor ends the search. An opaque
+                            # external base anywhere before it may also shadow.
+                            break
+                        if name in provider.uncertain or any(
+                            n in provider.members or n in provider.uncertain
+                            for n in match["native_names"]
+                        ):
+                            break
+                        if name in provider.members:
+                            if providers is None:
+                                providers = proven_providers(order, cls)
+                            if provider in providers and _file_allowed(match, provider.path):
+                                line = provider.members[name]
+                                results[rule.id, provider.path, line] = Finding(
+                                    rule_id=rule.id, breaks_in=normalise_version(rule.breaks_in),
+                                    file=provider.path, line=line, confidence=rule.confidence, symbol=name,
+                                )
+                            break
+        return sorted(results.values(), key=lambda f: (f.file, f.line, f.rule_id))
 
 
 def _awaited_calls(tree: ast.Module) -> set[int]:
@@ -515,19 +1031,19 @@ def _awaited_calls(tree: ast.Module) -> set[int]:
 
 def _match_call(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Call, str]]:
     names = set(matcher.get("names", ()))
     awaited = _awaited_calls(tree) if matcher.get("not_awaited") else frozenset()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and id(node) not in awaited:
             name = _called_name(node)
             if name in names and _module_allowed(matcher, node, name, imports):
-                yield node.lineno, name
+                yield node, name
 
 
 def _match_attr_access(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Attribute, str]]:
     names = set(matcher.get("names", ()))
     for node in ast.walk(tree):
         if (
@@ -535,12 +1051,38 @@ def _match_attr_access(
             and node.attr in names
             and isinstance(node.ctx, ast.Load)
         ):
-            yield node.lineno, node.attr
+            yield node, node.attr
+
+
+def _module_matches(module_name: str, wanted: Collection[str]) -> bool:
+    return any(
+        module_name == mod or module_name.startswith(f"{mod}.")
+        for mod in wanted
+    )
+
+
+def _match_import(
+    matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
+) -> Iterator[tuple[ast.stmt, str]]:
+    """``import <mod>`` / ``import <mod>.<sub>`` / ``from <mod>[.<sub>] import ...``."""
+    modules = set(matcher.get("modules", ()))
+    if not modules:
+        return
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _module_matches(alias.name, modules):
+                    yield node, alias.name
+        elif isinstance(node, ast.ImportFrom):
+            if node.level or node.module is None:
+                continue
+            if _module_matches(node.module, modules):
+                yield node, node.module
 
 
 def _match_import_from(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.ImportFrom, str]]:
     """``from <deprecating module> import <name>``.
 
     Core's second removal mechanism, ``_DEPRECATED_X = DeprecatedAlias(...)``
@@ -558,7 +1100,7 @@ def _match_import_from(
             continue
         for alias in node.names:
             if alias.name in names:
-                yield node.lineno, f"{node.module}.{alias.name}"
+                yield node, f"{node.module}.{alias.name}"
 
 
 def _annotation_resolves(
@@ -881,7 +1423,7 @@ def _walk_typed_scopes(
 
 def _match_attr_access_typed(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Attribute, str]]:
     """``attr_access`` gated on proving what the receiver is.
 
     Exists for ``DeviceEntry.config_entries``, whose name collides with the
@@ -900,10 +1442,11 @@ def _match_attr_access_typed(
         ):
             continue
         value = node.value
-        if isinstance(value, ast.Name) and value.id in entries:
-            yield node.lineno, node.attr
+        target = value.target if isinstance(value, ast.NamedExpr) else value
+        if isinstance(target, ast.Name) and target.id in entries:
+            yield node, node.attr
         elif _yields_entry(matcher, value, imports, receivers):
-            yield node.lineno, node.attr
+            yield node, node.attr
 
 
 def _reads_like_a_key(node: ast.expr) -> bool:
@@ -949,7 +1492,7 @@ def _module_in_reach(matcher: dict[str, Any], imports: dict[str, str]) -> bool:
 
 def _match_container_use(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.AST, str]]:
     """Deprecated *use* of a container attribute on a proved registry object.
 
     ``DeviceRegistry.devices`` is not deprecated. It is a view whose
@@ -1018,7 +1561,7 @@ def _match_container_use(
     for node, receivers, _entries in _walk_typed_scopes(matcher, tree, imports):
         symbol = deprecated_use(node, receivers)
         if symbol:
-            yield node.lineno, symbol
+            yield node, symbol
 
 
 def _matcher_kwargs(matcher: dict[str, Any]) -> set[str]:
@@ -1030,7 +1573,7 @@ def _matcher_kwargs(matcher: dict[str, Any]) -> set[str]:
 
 def _match_call_kwarg(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Call, str]]:
     names = set(matcher.get("names", ()))
     wanted = _matcher_kwargs(matcher)
     for node in ast.walk(tree):
@@ -1039,12 +1582,12 @@ def _match_call_kwarg(
                 continue
             hit = sorted({k.arg for k in node.keywords if k.arg in wanted})
             if hit:
-                yield node.lineno, f"{_called_name(node)}({hit[0]}=...)"
+                yield node, f"{_called_name(node)}({hit[0]}=...)"
 
 
 def _match_call_missing_kwarg(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Call, str]]:
     """A call that omits a keyword core now requires.
 
     ``requires`` is the rest of core's own guard.
@@ -1066,7 +1609,7 @@ def _match_call_missing_kwarg(
             if not requires <= passed:
                 continue
             if kwarg not in passed:
-                yield node.lineno, f"{_called_name(node)}(no {kwarg})"
+                yield node, f"{_called_name(node)}(no {kwarg})"
 
 
 #: Methods that add keys out of sight of the assignment that built the mapping.
@@ -1226,7 +1769,7 @@ def _resolve_mapping_name(
 
 def _match_call_missing_arg_key(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Call, str]]:
     """A call whose mapping argument provably does not set a required key.
 
     Core's statistics helpers take their options inside ``metadata``, not as
@@ -1257,7 +1800,7 @@ def _match_call_missing_arg_key(
                 parents = _parents(tree)
             keys = _resolve_mapping_name(argument.id, node, parents, constructors)
         if keys is not None and key not in keys:
-            yield node.lineno, f"{_called_name(node)}(no {key})"
+            yield node, f"{_called_name(node)}(no {key})"
 
 
 def _looks_like_hass(node: ast.expr) -> bool:
@@ -1269,28 +1812,62 @@ def _looks_like_hass(node: ast.expr) -> bool:
     return False
 
 
+def _expr_name(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
 def _match_call_hass_argument(
     matcher: dict[str, Any], tree: ast.Module, imports: dict[str, str]
-) -> Iterator[tuple[int, str]]:
+) -> Iterator[tuple[ast.Call, str]]:
     """Only fire when ``hass`` is actually passed.
 
     ``@deprecated_hass_argument`` marks the *first argument* as ignored, so
     ``async_extract_entity_ids(call)`` is healthy while
     ``async_extract_entity_ids(hass, call)`` is not. Flagging both was a real
     false positive measured on AlexxIT/YandexStation, which does both on
-    consecutive lines.
+    consecutive lines. Also catches ``functools.partial(fn, hass, ...)`` and
+    ``hass.async_add_executor_job(fn, hass, ...)``.
     """
     names = set(matcher.get("names", ()))
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and _called_name(node) in names):
+        if not isinstance(node, ast.Call):
             continue
-        if not _module_allowed(matcher, node, _called_name(node), imports):
+        name = _called_name(node)
+        if name in names:
+            target_func = node.func
+            pos_args = node.args
+            kw_args = node.keywords
+            target_name = name
+        elif (
+            resolve_imported_name(node.func, imports) == "functools.partial"
+            and node.args
+            and (target_name := _expr_name(node.args[0])) in names
+        ):
+            target_func = node.args[0]
+            pos_args = node.args[1:]
+            kw_args = node.keywords
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "async_add_executor_job"
+            and node.args
+            and (target_name := _expr_name(node.args[0])) in names
+        ):
+            target_func = node.args[0]
+            pos_args = node.args[1:]
+            kw_args = []
+        else:
             continue
-        passes_hass = any(k.arg == "hass" for k in node.keywords) or (
-            bool(node.args) and _looks_like_hass(node.args[0])
+        if not _callable_module_allowed(matcher, target_func, target_name, imports):
+            continue
+        passes_hass = any(k.arg == "hass" for k in kw_args) or (
+            bool(pos_args) and _looks_like_hass(pos_args[0])
         )
         if passes_hass:
-            yield node.lineno, f"{_called_name(node)}(hass, ...)"
+            yield node, f"{target_name}(hass, ...)"
 
 
 # --------------------------------------------------------------------------- #
@@ -1299,7 +1876,7 @@ def _match_call_hass_argument(
 
 #: Extensions the ``js`` matcher applies to. ``.d.ts`` files are excluded by
 #: the callers: a type declaration describes the API, it does not call it.
-JS_SUFFIXES = (".js", ".mjs", ".ts")
+JS_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx")
 
 #: Directory names holding somebody else's code. A finding in here is not the
 #: repository's to fix. Every walker -- tarball, checkout, installed tree --
@@ -1322,8 +1899,119 @@ JS_MIN_TOKEN_LENGTH = 12
 _JS_CONTEXT_RE = re.compile(
     r"\.\s*callWS\s*\(|\.\s*sendMessagePromise\s*\(|subscribeDeviceRegistry|[\"'`]config/device_registry"
 )
+_JS_WS_SEND_RE = re.compile(r"\.\s*(?:callWS|sendMessagePromise|sendMessage)\s*\(")
 
 _JS_TOKEN_RES: dict[str, re.Pattern[str]] = {}
+_JS_CUSTOM_ELEMENT_RES: dict[str, tuple[re.Pattern[str], re.Pattern[str]]] = {}
+_JS_IMPORT_RES: dict[str, tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]] = {}
+
+
+def _js_custom_element_res(token: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    patterns = _JS_CUSTOM_ELEMENT_RES.get(token)
+    if patterns is None:
+        escaped = re.escape(token)
+        tag_re = re.compile(
+            rf"""<(?:/\s*)?(?P<token>{escaped})(?![\w$-])(?=[\s>/`"'\\])"""
+        )
+        api_re = re.compile(
+            r"""\b(?:createElement|get|whenDefined|define|querySelector|querySelectorAll|closest)"""
+            rf"""\s*\(\s*(?P<quote>["'`])(?P<token>{escaped})(?P=quote)"""
+        )
+        patterns = (tag_re, api_re)
+        _JS_CUSTOM_ELEMENT_RES[token] = patterns
+    return patterns
+
+
+def _js_import_res(token: str) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    patterns = _JS_IMPORT_RES.get(token)
+    if patterns is None:
+        escaped = re.escape(token)
+        mod = rf"(?P<token>{escaped}(?:/[^\"']*)?)"
+        from_re = re.compile(
+            rf"""\b(?:import|export)\b(?P<clause>[^;\n]*?)\bfrom\s*(?P<quote>["']){mod}(?P=quote)"""
+        )
+        side_re = re.compile(rf"""\bimport\s*(?P<quote>["']){mod}(?P=quote)""")
+        dyn_re = re.compile(
+            rf"""\b(?:import|require)\s*\(\s*(?P<quote>["']){mod}(?P=quote)\s*\)"""
+        )
+        patterns = (from_re, side_re, dyn_re)
+        _JS_IMPORT_RES[token] = patterns
+    return patterns
+
+
+def _js_import_names_match(clause: str, names: Collection[str]) -> bool:
+    if not names:
+        return True
+    brace = re.search(r"\{([^}]*)\}", clause)
+    if not brace:
+        return False
+    imported: set[str] = set()
+    for part in brace.group(1).split(","):
+        spec = part.strip()
+        if not spec:
+            continue
+        if spec.startswith("type "):
+            spec = spec[5:].strip()
+        head = re.split(r"\s+as\s+", spec, maxsplit=1)[0].strip()
+        if head:
+            imported.add(head)
+    return bool(imported & set(names))
+
+
+def _js_ws_command_hit(text: str, token: str) -> tuple[int, str] | None:
+    escaped = re.escape(token)
+    direct = re.search(
+        r"""\.(?:callWS|sendMessagePromise|sendMessage)\s*\(\s*\{[^}]{0,200}?"""
+        r"""(?:type|["']type["'])\s*:\s*"""
+        rf"""(?P<quote>["'`])(?P<token>{escaped})(?P=quote)(?=\s*[,}}])""",
+        text,
+    )
+    if direct:
+        return direct.start("token"), ""
+    literal = re.search(
+        rf"""(?P<quote>["'`])(?P<token>{escaped})(?P=quote)""",
+        text,
+    )
+    if literal:
+        return (
+            literal.start("token"),
+            "JavaScript WebSocket command not directly in a callWS/sendMessage call",
+        )
+    return None
+
+
+def _js_declarative_hit(
+    pattern: str, text: str, token: str, matcher: dict[str, Any], has_ws: bool
+) -> tuple[int, str] | None:
+    if pattern == "ws_command":
+        if not (has_ws or _JS_WS_SEND_RE.search(text)):
+            return None
+        if len(token) < JS_MIN_TOKEN_LENGTH and "/" not in token:
+            return None
+        return _js_ws_command_hit(text, token)
+    if pattern == "custom_element":
+        if "-" not in token:
+            return None
+        for regex in _js_custom_element_res(token):
+            hit = regex.search(text)
+            if hit:
+                return hit.start("token"), ""
+        return None
+    if pattern == "js_import":
+        if len(token) < 3:
+            return None
+        names = matcher.get("names") or ()
+        from_re, side_re, dyn_re = _js_import_res(token)
+        for hit in from_re.finditer(text):
+            if _js_import_names_match(hit.group("clause"), names):
+                return hit.start("token"), ""
+        if not names:
+            for regex in (side_re, dyn_re):
+                hit = regex.search(text)
+                if hit:
+                    return hit.start("token"), ""
+        return None
+    return None
 
 
 def _js_token_re(token: str) -> re.Pattern[str]:
@@ -1344,13 +2032,126 @@ def _js_token_re(token: str) -> re.Pattern[str]:
     return pattern
 
 
+_DATA_BASE64_URI_RE = re.compile(
+    r"data:[^\"'`\r\n()<>\\{}\[\],:]*?;base64,[A-Za-z0-9+/=%_-]+"
+)
+_DATA_SVG_URI_RE = re.compile(
+    r"([\"'`])data:image/svg\+xml(?:\\.|(?!\1)[^\\\r\n])*\1"
+)
+_SOURCEMAP_URL_RE = re.compile(r"(?://|/\*)[#@]\s*sourceMappingURL=([^\s*]+)")
+MAX_SOURCEMAP_BYTES = 4 * 1024 * 1024
+
+
 def looks_minified_js(path: str, text: str) -> bool:
     """A ``.min.js`` name or a bundler-length line. Skipped and counted by the
     callers, because matching a 200 KB single-line bundle proves nothing about
     which source line is responsible."""
     if _basename(path).endswith(".min.js"):
         return True
-    return any(len(line) > JS_MAX_LINE_LENGTH for line in text.split("\n"))
+    for line in text.split("\n"):
+        if len(line) <= JS_MAX_LINE_LENGTH:
+            continue
+        cleaned = _DATA_SVG_URI_RE.sub(
+            r"\1\1", _DATA_BASE64_URI_RE.sub("", line)
+        ).strip()
+        if len(cleaned) > JS_MAX_LINE_LENGTH:
+            return True
+    return False
+
+
+def normalize_sourcemap_path(
+    source_name: str, excluded_dirs: Collection[str] = VENDOR_DIRECTORIES
+) -> str | None:
+    """Clean bundler prefixes and reject vendor, declaration, or non-JS entries."""
+    cleaned = source_name.strip().replace("\\", "/")
+    if not cleaned or cleaned.startswith("\x00"):
+        return None
+    for prefix in ("webpack:///./", "webpack:///", "vite:///", "rollup:///", "file:///"):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    if "://" in cleaned:
+        cleaned = cleaned.split("://", 1)[1]
+    parts = [
+        part
+        for part in posixpath.normpath(cleaned).split("/")
+        if part not in ("", ".", "..")
+    ]
+    if not parts:
+        return None
+    if any(part in excluded_dirs or part == "webpack" for part in parts):
+        return None
+    rel = "/".join(parts)
+    if rel.endswith(".d.ts") or not rel.endswith(JS_SUFFIXES):
+        return None
+    return rel
+
+
+def extract_sourcemap_data(
+    raw: bytes,
+    max_bytes: int = MAX_SOURCEMAP_BYTES,
+    excluded_dirs: Collection[str] = VENDOR_DIRECTORIES,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Extract ``sourcesContent`` entries from raw sourcemap JSON bytes."""
+    if len(raw) > max_bytes:
+        return [], False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return [], False
+    if not isinstance(data, dict):
+        return [], False
+    sources = data.get("sources")
+    contents = data.get("sourcesContent")
+    if not isinstance(sources, list) or not isinstance(contents, list):
+        return [], False
+
+    extracted: list[tuple[str, str]] = []
+    total_bytes = 0
+    fully_covered = True
+    for index, source_name in enumerate(sources):
+        if not isinstance(source_name, str):
+            continue
+        rel = normalize_sourcemap_path(source_name, excluded_dirs=excluded_dirs)
+        if rel is None:
+            continue
+        content = contents[index] if index < len(contents) else None
+        if not isinstance(content, str):
+            fully_covered = False
+            continue
+        encoded_len = len(content.encode("utf-8"))
+        if total_bytes + encoded_len > max_bytes:
+            fully_covered = False
+            break
+        total_bytes += encoded_len
+        extracted.append((rel, content))
+
+    return extracted, bool(extracted) and fully_covered
+
+
+def sourcemap_comment_target(text: str) -> str:
+    """Return the last ``sourceMappingURL`` target in ``text``, or ``""``."""
+    matches = _SOURCEMAP_URL_RE.findall(text)
+    return matches[-1].strip() if matches else ""
+
+
+def decode_inline_sourcemap(
+    target: str,
+    max_bytes: int = MAX_SOURCEMAP_BYTES,
+    excluded_dirs: Collection[str] = VENDOR_DIRECTORIES,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Decode an inline ``data:...;base64,...`` sourcemap target."""
+    if not (target.startswith("data:") and ";base64," in target):
+        return [], False
+    payload = target.split(";base64,", 1)[1]
+    # Base64 expands 4 chars per 3 bytes; reject oversized payloads before decoding.
+    if len(payload) > ((max_bytes // 3) + 1) * 4 + 4:
+        return [], False
+    try:
+        raw = base64.b64decode(payload, validate=True)
+    except (ValueError, binascii.Error):
+        return [], False
+    return extract_sourcemap_data(raw, max_bytes=max_bytes, excluded_dirs=excluded_dirs)
 
 
 def strip_js_comments(source: str) -> str:
@@ -1414,14 +2215,21 @@ def strip_js_comments(source: str) -> str:
 
 
 def match_js_source(
-    path: str, source: str | bytes, rules: Iterable[Rule], stats: ScanStats | None = None
+    path: str,
+    source: str | bytes,
+    rules: Iterable[Rule],
+    stats: ScanStats | None = None,
+    *,
+    minified_only: bool = False,
 ) -> list[Finding]:
     """Run every ``js`` rule over one JavaScript/TypeScript file.
 
     Text matching, not parsing: one finding per rule at its first occurrence,
-    comments stripped first, and nothing at all unless the file references the
-    WebSocket API (see ``_JS_CONTEXT_RE``). Non-``js`` rules are ignored, the
-    mirror of :func:`match_source` ignoring ``js`` ones.
+    comments stripped first. Legacy WS rules require ``_JS_CONTEXT_RE``;
+    declarative ``pattern`` rules support ``ws_command``, ``custom_element``,
+    and ``js_import``, with ``minified_safe`` enabling scanning on minified
+    bundles. Non-``js`` rules are ignored, the mirror of :func:`match_source`
+    ignoring ``js`` ones.
     """
     if isinstance(source, bytes):
         try:
@@ -1435,8 +2243,8 @@ def match_js_source(
         stats.files_scanned += 1
 
     text = strip_js_comments(source)
-    if not _JS_CONTEXT_RE.search(text):
-        return []
+    is_minified = minified_only or looks_minified_js(path, text)
+    has_ws_context = bool(_JS_CONTEXT_RE.search(text))
 
     findings: list[Finding] = []
     for rule in rules:
@@ -1445,25 +2253,85 @@ def match_js_source(
             continue
         if not _file_allowed(matcher, path):
             continue
-        token = matcher.get("token") or ""
-        if len(token) < JS_MIN_TOKEN_LENGTH:
+        if is_minified and not matcher.get("minified_safe"):
             continue
-        hit = _js_token_re(token).search(text)
-        if hit is None:
-            continue
-        findings.append(
-            Finding(
-                rule_id=rule.id,
-                breaks_in=normalise_version(rule.breaks_in),
-                file=path,
-                line=text.count("\n", 0, hit.start()) + 1,
-                confidence=rule.confidence,
-                symbol=token,
-            )
+        pattern = matcher.get("pattern") or matcher.get("pattern_type")
+        tokens = matcher.get("tokens") or (
+            [matcher["token"]] if matcher.get("token") else []
         )
+        if not tokens:
+            continue
+        if pattern is None:
+            if not has_ws_context:
+                continue
+            for token in tokens:
+                if len(token) < JS_MIN_TOKEN_LENGTH:
+                    continue
+                hit = _js_token_re(token).search(text)
+                if hit is None:
+                    continue
+                evidence = _js_registry_use(text, token)
+                offset = evidence.start("token") if evidence else hit.start()
+                uncertainty = (
+                    ""
+                    if evidence
+                    else "JavaScript token not tied to a device registry operation"
+                )
+                findings.append(
+                    Finding(
+                        rule_id=rule.id,
+                        breaks_in=normalise_version(rule.breaks_in),
+                        file=path,
+                        line=text.count("\n", 0, offset) + 1,
+                        confidence=rule.confidence,
+                        symbol=token,
+                        uncertainty=uncertainty,
+                    )
+                )
+                break
+            continue
+
+        for token in tokens:
+            result = _js_declarative_hit(pattern, text, token, matcher, has_ws_context)
+            if result is None:
+                continue
+            offset, uncertainty = result
+            findings.append(
+                Finding(
+                    rule_id=rule.id,
+                    breaks_in=normalise_version(rule.breaks_in),
+                    file=path,
+                    line=text.count("\n", 0, offset) + 1,
+                    confidence=rule.confidence,
+                    symbol=token,
+                    uncertainty=uncertainty,
+                )
+            )
+            break
 
     findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
     return findings
+
+
+def _js_registry_use(text: str, token: str) -> re.Match[str] | None:
+    """Recognise a direct WS send or a field read in an immediate list callback."""
+    ws = r"""\.(?:callWS|sendMessagePromise)\s*\(\s*\{\s*(?:type|["']type["'])\s*:\s*"""
+    identifier = r"[A-Za-z_$][\w$]*"
+    if "/" in token:
+        pattern = rf"""{ws}(?P<quote>["'])(?P<token>{re.escape(token)})(?P=quote)(?=\s*[,}}])"""
+    else:
+        pattern = (
+            rf"\bconst\s+(?P<devices>{identifier})\s*=\s*await\s+{identifier}{ws}"
+            r"""["']config/device_registry/list["']\s*}\s*\);\s*(?:return\s+)?"""
+            rf"(?P=devices)\.(?:filter|find|map|some|every)\(\s*\(?(?P<device>{identifier})"
+            rf"\)?\s*=>\s*(?P=device)\.(?P<token>{re.escape(token)})(?![\w$])"
+        )
+    strings = re.compile(r"""(["'`])(?:\\[\s\S]|(?!\1)[^\\])*\1""")
+    literals = list(strings.finditer(text))
+    return next((
+        hit for hit in re.finditer(pattern, text)
+        if not any(literal.start() <= hit.start() < literal.end() for literal in literals)
+    ), None)
 
 
 def dedupe_js_findings(findings: list[Finding]) -> list[Finding]:
@@ -1474,9 +2342,9 @@ def dedupe_js_findings(findings: list[Finding]) -> list[Finding]:
     fix; the source file is the one worth a maintainer's click.
     """
 
-    def rank(finding: Finding) -> tuple[bool, str, int]:
+    def rank(finding: Finding) -> tuple[bool, bool, str, int]:
         in_dist = ("/" + finding.file).find("/dist/") != -1
-        return (in_dist, finding.file, finding.line)
+        return (bool(finding.uncertainty), in_dist, finding.file, finding.line)
 
     best: dict[str, Finding] = {}
     for finding in findings:
@@ -1496,11 +2364,16 @@ def _needles(matcher: dict[str, Any]) -> list[str]:
     receiver-aware matchers cost more than the parse did. Every shipped
     identifier is ASCII, which is what makes the text test sound.
     """
-    for key in ("names", "bases"):
-        if matcher.get(key):
-            return list(matcher[key])
     container = matcher.get("container")
-    return [container] if container else []
+    if container:
+        return [container]
+    if matcher.get("names") or matcher.get("methods"):
+        return [*(matcher.get("names") or ()), *(matcher.get("methods") or ())]
+    if matcher.get("bases"):
+        return list(matcher["bases"])
+    if matcher.get("type") == "import" and matcher.get("modules"):
+        return [module.split(".")[0] for module in matcher["modules"]]
+    return []
 
 
 _DISPATCH = {
@@ -1515,12 +2388,831 @@ _DISPATCH = {
     "call_missing_kwarg": _match_call_missing_kwarg,
     "call_missing_arg_key": _match_call_missing_arg_key,
     "call_hass_argument": _match_call_hass_argument,
+    "import": _match_import,
     "import_from": _match_import_from,
 }
 
 
+_FALLBACK_SCOPES = (
+    ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+)
+
+
+def _binding_name(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+        return node.id
+    if isinstance(node, ast.arg):
+        return node.arg
+    if isinstance(node, ast.alias):
+        return node.asname or node.name.split(".")[0]
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef,
+                         ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return node.name
+    if isinstance(node, ast.MatchMapping):
+        return node.rest
+    return None
+
+
+def _modern_calls(branch: ast.AST | list[ast.stmt]) -> Iterator[ast.Call]:
+    """Find direct replacement calls, not mentions in deferred or dead code."""
+    pending = [branch]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list):
+            for statement in node:
+                pending.append(statement)
+                if isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                    break
+        elif isinstance(node, (ast.If, ast.IfExp)):
+            if isinstance(node.test, ast.Constant):
+                pending.append(node.body if node.test.value else node.orelse)
+            else:
+                pending.extend((node.body, node.orelse))
+        elif isinstance(node, ast.Call):
+            yield node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return, ast.Await)):
+            if node.value is not None:
+                pending.append(node.value)
+
+
+def _branch_bindings(branch: ast.AST | list[ast.stmt]) -> Iterator[str | None]:
+    # A walrus in a comprehension can bind in the containing scope. Walking
+    # the whole branch also conservatively catches nested global/nonlocal writes.
+    roots = branch if isinstance(branch, list) else [branch]
+    for root in roots:
+        yield from map(_binding_name, ast.walk(root))
+
+
+def _has_keyword(call: ast.Call, keyword: str) -> bool:
+    return any(item.arg == keyword for item in call.keywords)
+
+
+def _receiver_call(call: ast.Call, receiver: str, method: str) -> bool:
+    func = call.func
+    return (
+        isinstance(func, ast.Attribute) and func.attr == method
+        and isinstance(func.value, ast.Name) and func.value.id == receiver
+    )
+
+
+def _via_device_fallback(
+    call: ast.Call,
+    test: ast.expr,
+    old_branch: ast.AST | list[ast.stmt],
+    modern_branch: ast.AST | list[ast.stmt],
+) -> bool:
+    if (
+        not isinstance(test, ast.Call) or not isinstance(test.func, ast.Name)
+        or test.func.id != "hasattr" or len(test.args) != 2 or test.keywords
+    ):
+        return False
+    receiver, feature = test.args
+    if (
+        not isinstance(receiver, ast.Name) or not isinstance(feature, ast.Constant)
+        or feature.value != "async_get_device_by_identifier"
+        or not _receiver_call(call, receiver.id, "async_get_or_create")
+    ):
+        return False
+    # The same registry object must be used on both sides of the capability test.
+    if receiver.id in _branch_bindings(old_branch) or receiver.id in _branch_bindings(modern_branch):
+        return False
+    return any(
+        _receiver_call(node, receiver.id, "async_get_or_create")
+        and _has_keyword(node, "via_device_id")
+        and not any(keyword.arg in {None, "via_device"} for keyword in node.keywords)
+        for node in _modern_calls(modern_branch)
+    )
+
+
+def _imported_name(node: ast.AST, module: str, symbol: str) -> ast.alias | None:
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == module:
+        return next((item for item in node.names if item.name == symbol), None)
+    return None
+
+
+def _astral_fallback_flags(tree: ast.Module, bindings: dict[str, list[ast.AST]]) -> dict[str, tuple[str, str]]:
+    """Return boolean guards bound by a paired HA import fallback."""
+    result = {}
+    if "ImportError" in bindings:
+        return result
+    for block in tree.body:
+        if (
+            not isinstance(block, ast.Try) or block.orelse or block.finalbody
+            or len(block.handlers) != 1
+        ):
+            continue
+        handler = block.handlers[0]
+        if not isinstance(handler.type, ast.Name) or handler.type.id != "ImportError":
+            continue
+        modern = flag = None
+        for statement in block.body[:-1]:
+            new_import = _imported_name(statement, "homeassistant.helpers.sun", "get_astral_observer")
+            if (
+                isinstance(statement, ast.ImportFrom) and new_import
+                and len(statement.names) == 1 and modern is None
+            ):
+                modern = new_import
+            # HA's Astral dependency supplies these helpers. Arbitrary imports
+            # in the try could select the fallback even on a modern HA release.
+            elif not (
+                isinstance(statement, ast.ImportFrom) and statement.level == 0
+                and statement.module == "astral.sun"
+                and {item.name for item in statement.names} <= {"azimuth", "elevation"}
+            ):
+                break
+        else:
+            tail = block.body[-1]
+            if (
+                modern and isinstance(tail, ast.Assign) and len(tail.targets) == 1
+                and isinstance(tail.targets[0], ast.Name)
+                and isinstance(tail.value, ast.Constant) and tail.value.value is True
+            ):
+                flag = tail.targets[0]
+        if flag is None or modern is None or len(handler.body) < 2:
+            continue
+        old = _imported_name(handler.body[0], "homeassistant.helpers.sun", "get_astral_location")
+        fallback = handler.body[1]
+        if not (
+            old and isinstance(fallback, ast.Assign) and len(fallback.targets) == 1
+            and isinstance(fallback.targets[0], ast.Name) and fallback.targets[0].id == flag.id
+            and isinstance(fallback.value, ast.Constant) and fallback.value.value is False
+        ):
+            continue
+        new_name, old_name = modern.asname or modern.name, old.asname or old.name
+        if (
+            set(bindings.get(flag.id, ())) == {flag, fallback.targets[0]}
+            and bindings.get(new_name) == [modern] and bindings.get(old_name) == [old]
+        ):
+            result[flag.id] = (new_name, old_name)
+    return result
+
+
+def _fallback_branches(
+    call: ast.AST, parents: dict[ast.AST, tuple[ast.AST, str]], *, immediate: bool = True,
+) -> Iterator[tuple[ast.expr, ast.AST | list[ast.stmt], ast.AST | list[ast.stmt]]]:
+    """Yield an absence branch or an immediate fallback after a modern return."""
+    current: ast.AST = call
+    while current in parents:
+        parent, field = parents[current]
+        if isinstance(parent, _FALLBACK_SCOPES):
+            if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and field == "body":
+                index = parent.body.index(current)
+                guards = parent.body[max(0, index - 1):index] if immediate else parent.body[:index]
+                for guard in guards:
+                    if (
+                        isinstance(guard, ast.If) and not guard.orelse
+                        and isinstance(guard.body[-1], ast.Return)
+                        and (not immediate or len(guard.body) == 1)
+                        and not (
+                            isinstance(guard.test, ast.UnaryOp) and isinstance(guard.test.op, ast.Not)
+                        )
+                    ):
+                        yield guard.test, current if immediate else parent.body[
+                            parent.body.index(guard) + 1:index + 1
+                        ], guard.body
+            return
+        if isinstance(parent, (ast.If, ast.IfExp)):
+            test = parent.test
+            if field == "body" and isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                yield test.operand, parent.body, parent.orelse
+            elif field == "orelse" and not (
+                isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not)
+            ):
+                yield test, parent.orelse, parent.body
+        current = parent
+
+
+def _source_context(
+    nodes: Iterable[ast.AST],
+) -> tuple[dict[str, list[ast.AST]], dict[ast.AST, tuple[ast.AST, str]]]:
+    bindings: dict[str, list[ast.AST]] = {}
+    parents: dict[ast.AST, tuple[ast.AST, str]] = {}
+    for node in nodes:
+        if (name := _binding_name(node)) is not None:
+            bindings.setdefault(name, []).append(node)
+        for field_name, value in ast.iter_fields(node):
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    parents[child] = (node, field_name)
+    return bindings, parents
+
+
+_REGISTRY_MODULE = "homeassistant.helpers.device_registry"
+_REGISTRY_TYPES = {
+    "module": _REGISTRY_MODULE,
+    "registry_factory": "async_get",
+    "registry_types": ["DeviceRegistry"],
+    "entry_types": ["DeviceEntry", "DeletedDeviceEntry", "ChildDeviceEntry"],
+    "entry_methods": ["async_get", "async_get_device", "async_get_device_by_identifier",
+                      "async_get_device_by_connection", "async_get_or_create"],
+    "entry_functions": ["async_entries_for_config_entry", "async_entries_for_area",
+                        "async_entries_for_label", "async_entries_for_parent_device"],
+    "entry_containers": ["devices", "deleted_devices"],
+    "entry_params": {"async_remove_config_entry_device": 3},
+}
+_TRACKER_MODULE = "homeassistant.components.device_tracker"
+_CONCENTRATION_MEMBERS = {
+    "CONCENTRATION_MICROGRAMS_PER_CUBIC_METER": "UnitOfDensity.MICROGRAMS_PER_CUBIC_METER",
+    "CONCENTRATION_PARTS_PER_MILLION": "UnitOfRatio.PARTS_PER_MILLION",
+}
+_REGISTRY_FEATURES = {
+    # (known Core capability, fallback receiver type). A name or comment
+    # suggesting compatibility is not evidence that the capability exists.
+    "device-registry-async-get-device": ("async_get_device_by_identifier", "registry"),
+    "device-registry-config-entry-mutation-params": ("new_config_entry_id", "registry"),
+    "device-entry-primary-config-entry": ("config_entry_id", "entry"),
+    "device-entry-config-entries": ("config_entry_id", "entry"),
+}
+
+
+def _simple_assign(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+        return stmt.targets[0].id, stmt.value
+    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+        return stmt.target.id, stmt.value
+    return None
+
+
+def _module_location(path: str) -> tuple[tuple[str, ...], str]:
+    parts = PurePosixPath(path).with_suffix("").parts
+    if not parts:
+        return (), ""
+    package = parts[:-1]
+    module = ".".join(package if parts[-1] == "__init__" else parts)
+    return package, module
+
+
+def _inline_version_kind(node: ast.expr, resolve: Callable[[ast.expr], str | None]) -> str | None:
+    if isinstance(node, ast.Tuple) and len(node.elts) == 2 and [
+        resolve(part) for part in node.elts
+    ] == ["homeassistant.const.MAJOR_VERSION", "homeassistant.const.MINOR_VERSION"]:
+        return "tuple"
+    if (
+        isinstance(node, ast.Call) and resolve(node.func) == "awesomeversion.AwesomeVersion"
+        and len(node.args) == 1 and not node.keywords
+        and resolve(node.args[0]) == "homeassistant.const.__version__"
+    ):
+        return "awesome"
+    return None
+
+
+def _extract_version_symbols(
+    path: str, tree: ast.Module, imports: dict[str, str], bindings: dict[str, list[ast.AST]],
+) -> dict[str, str]:
+    """Record module-level aliases of Home Assistant's version tuple or AwesomeVersion."""
+    if "*" in bindings:
+        return {}
+    _, module = _module_location(path)
+    if not module:
+        return {}
+
+    def stable(node: ast.expr) -> str | None:
+        if not (name := _dotted(node)):
+            return None
+        bound = bindings.get(name.split(".")[0], [])
+        if len(bound) == 1 and isinstance(bound[0], ast.alias):
+            return resolve_imported_name(node, imports)
+        return None
+
+    found: dict[str, str] = {}
+    for stmt in tree.body:
+        pair = _simple_assign(stmt)
+        if pair and len(bindings.get(pair[0], ())) == 1:
+            if kind := _inline_version_kind(pair[1], stable):
+                found[f"{module}.{pair[0]}"] = kind
+    return found
+
+
+class _MatchEvidence:
+    """Prove only small, local absence guards. Keep other matches visible."""
+
+    def __init__(
+        self, tree: ast.Module, imports: dict[str, str], *,
+        path: str = "", version_symbols: dict[str, str] | None = None,
+    ) -> None:
+        self.tree = tree
+        self.imports = imports
+        self.bindings, self.parents = _source_context(ast.walk(tree))
+        self.package, self.module = _module_location(path)
+        self.version_symbols = dict(version_symbols or {})
+        self.version_symbols.update(_extract_version_symbols(path, tree, imports, self.bindings))
+        self.external_bindings = {
+            name for node in self.parents if isinstance(node, (ast.Global, ast.Nonlocal))
+            for name in node.names
+        }
+        self.types: dict[ast.AST, tuple[set[str], set[str]]] | None = None
+        self.type_imports: dict[str, str] = {}
+        self.astral_flags: dict[str, tuple[str, str]] | None = None
+
+    def _stable_import(self, node: ast.expr) -> str | None:
+        if "*" in self.bindings or not (name := _dotted(node)):
+            return None
+        bindings = self.bindings.get(name.split(".")[0], [])
+        if len(bindings) == 1 and isinstance(bindings[0], ast.alias):
+            return resolve_imported_name(node, self.imports)
+        return None
+
+    def _resolve_symbol(self, node: ast.expr) -> str | None:
+        if "*" in self.bindings or not (name := _dotted(node)):
+            return None
+        if isinstance(node, ast.Name) and len(self.bindings.get(node.id, ())) == 1:
+            if self.module and f"{self.module}.{node.id}" in self.version_symbols:
+                return f"{self.module}.{node.id}"
+        head, dot, tail = name.partition(".")
+        bindings = self.bindings.get(head, [])
+        if len(bindings) == 1 and isinstance(bindings[0], ast.alias):
+            stmt, _ = self.parents.get(bindings[0], (None, ""))
+            if isinstance(stmt, ast.ImportFrom) and stmt.level:
+                if stmt.level > len(self.package):
+                    return None
+                prefix = ".".join(self.package[: len(self.package) - stmt.level + 1])
+                base = f"{prefix}.{stmt.module}" if stmt.module else prefix
+                full = f"{base}.{bindings[0].name}"
+                return f"{full}.{tail}" if dot else full
+            return resolve_imported_name(node, self.imports)
+        return None
+
+    def _version_kind(self, node: ast.expr) -> str | None:
+        if kind := _inline_version_kind(node, self._stable_import):
+            return kind
+        symbol = self._resolve_symbol(node)
+        return self.version_symbols.get(symbol) if symbol else None
+
+    def inactive(self, node: ast.AST, rule: Rule | None = None) -> bool:
+        current = node
+        while current in self.parents:
+            parent, field = self.parents[current]
+            if isinstance(parent, (ast.If, ast.IfExp)) and field in {"body", "orelse"}:
+                test = parent.test
+                negate = False
+                while isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                    test, negate = test.operand, not negate
+                value = (
+                    test.value if isinstance(test, ast.Constant) and isinstance(test.value, bool)
+                    else False if self._stable_import(test) == "typing.TYPE_CHECKING" else None
+                )
+                if value is not None and (value != negate) != (field == "body"):
+                    return True
+                # Only prune older-version branches. A future branch that
+                # still uses a deprecated API is not a compatibility fallback.
+                if rule and self._older_version_branch(test, field, negate, rule.breaks_in):
+                    return True
+            current = parent
+        if rule and isinstance(node, (ast.Import, ast.ImportFrom)):
+            if (rule.match or {}).get("skip_import_error_guard") and self._import_error_guarded(node):
+                return True
+            if isinstance(node, ast.ImportFrom):
+                return self._modern_import_first(node, rule)
+        return False
+
+    def _is_import_error_handler(self, handler: ast.ExceptHandler) -> bool:
+        if handler.type is None:
+            return False
+        if (
+            "ImportError" in self.bindings
+            or "ModuleNotFoundError" in self.bindings
+            or "*" in self.bindings
+        ):
+            return False
+        if len(handler.body) == 1 and isinstance(handler.body[0], ast.Raise):
+            return False
+        if isinstance(handler.type, ast.Name):
+            return handler.type.id in ("ImportError", "ModuleNotFoundError")
+        if isinstance(handler.type, ast.Tuple):
+            return any(
+                isinstance(elt, ast.Name)
+                and elt.id in ("ImportError", "ModuleNotFoundError")
+                for elt in handler.type.elts
+            )
+        return False
+
+    def _import_error_guarded(self, node: ast.AST) -> bool:
+        current = node
+        while current in self.parents:
+            parent, field = self.parents[current]
+            if isinstance(parent, _FALLBACK_SCOPES):
+                return False
+            if isinstance(parent, ast.Try) and field == "body":
+                if any(self._is_import_error_handler(h) for h in parent.handlers):
+                    return True
+            elif isinstance(parent, ast.ExceptHandler) and field == "body":
+                block, _ = self.parents.get(parent, (None, ""))
+                if (
+                    isinstance(block, ast.Try)
+                    and block.body
+                    and self._is_import_error_handler(parent)
+                ):
+                    return True
+            current = parent
+        return False
+
+    def paired_fallback(self, rule: Rule, call: ast.AST) -> bool:
+        if not isinstance(call, ast.Call) or "*" in self.bindings:
+            return False
+        via_device = rule.id == "device-info-via-device"
+        if via_device:
+            if "hasattr" in self.bindings:
+                return False
+        elif rule.id != "core-call-get-astral-location":
+            return False
+        elif self.astral_flags is None:
+            self.astral_flags = _astral_fallback_flags(self.tree, self.bindings)
+
+        for test, fallback, modern in _fallback_branches(call, self.parents):
+            if via_device and _via_device_fallback(call, test, fallback, modern):
+                receiver = call.func.value
+                if self._unrebound_name(call, receiver.id) and self._receiver(call, receiver, "registry"):
+                    return True
+            if isinstance(test, ast.Name) and self.astral_flags and test.id in self.astral_flags:
+                new_name, old_name = self.astral_flags[test.id]
+                if isinstance(call.func, ast.Name) and call.func.id == old_name and any(
+                    isinstance(node.func, ast.Name) and node.func.id == new_name
+                    for node in _modern_calls(modern)
+                ):
+                    return True
+        return False
+
+    def _older_version_branch(self, test: ast.expr, field: str, negate: bool, deadline: str) -> bool:
+        if not VERSION_RE.fullmatch(deadline):
+            return False
+        if isinstance(test, ast.BoolOp):
+            conjoin = isinstance(test.op, ast.And) != negate
+            if conjoin == (field == "body"):
+                return any(self._older_version_branch(v, field, negate, deadline) for v in test.values)
+            return False
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return False
+        left, right = test.left, test.comparators[0]
+        op = test.ops[0]
+        if not isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)):
+            return False
+        older = isinstance(op, (ast.Lt, ast.LtE)) != negate
+        if older != (field == "body"):
+            return False
+        strict_lt = isinstance(op, (ast.Lt, ast.GtE))
+        kind = self._version_kind(left)
+        if kind == "tuple" and isinstance(right, ast.Tuple):
+            parts = [part.value for part in right.elts if isinstance(part, ast.Constant)]
+            if not (len(parts) == len(right.elts) == 2 and all(type(part) is int for part in parts)):
+                return False
+            limit = parse_version(deadline)[:2]
+            return tuple(parts) <= limit if strict_lt else tuple(parts) < limit
+        if kind == "awesome":
+            threshold = None
+            if (
+                isinstance(right, ast.Call)
+                and self._stable_import(right.func) == "awesomeversion.AwesomeVersion"
+                and len(right.args) == 1 and not right.keywords
+                and isinstance(right.args[0], ast.Constant) and isinstance(right.args[0].value, str)
+            ):
+                threshold = right.args[0].value
+            elif isinstance(right, ast.Constant) and isinstance(right.value, str):
+                threshold = right.value
+            if threshold and VERSION_RE.fullmatch(threshold) is not None:
+                limit = parse_version(deadline)
+                return parse_version(threshold) <= limit if strict_lt else parse_version(threshold) < limit
+        return False
+
+    def _modern_import_first(self, node: ast.ImportFrom, rule: Rule) -> bool:
+        handler, field = self.parents[node]
+        if not isinstance(handler, ast.ExceptHandler) or field != "body":
+            return False
+        block, _ = self.parents[handler]
+        if (
+            not isinstance(block, ast.Try)
+            or not isinstance(handler.type, ast.Name) or handler.type.id != "ImportError"
+            or "ImportError" in self.bindings or "*" in self.bindings
+        ):
+            return False
+        modern = block.body[0]
+        if not (isinstance(modern, ast.ImportFrom) and not modern.level):
+            return False
+        if (
+            node.module == modern.module == "homeassistant.const"
+            and {alias.name for alias in modern.names} <= {"UnitOfDensity", "UnitOfRatio"}
+        ):
+            enums = {alias.asname or alias.name: alias.name for alias in modern.names}
+            assignments = {}
+            for stmt in block.body[1:]:
+                pair = _simple_assign(stmt)
+                if not (
+                    pair and isinstance(pair[1], ast.Attribute)
+                    and isinstance(pair[1].value, ast.Name) and pair[1].value.id in enums
+                ):
+                    return False
+                assignments[pair[0]] = f"{enums[pair[1].value.id]}.{pair[1].attr}"
+            aliases: dict[str, list[str]] = {}
+            for stmt in handler.body:
+                if (pair := _simple_assign(stmt)) and isinstance(pair[1], ast.Name):
+                    aliases.setdefault(pair[1].id, []).append(pair[0])
+            candidates = [old for old in node.names if old.name in rule.match["names"]]
+            return bool(candidates) and all(
+                old.name in _CONCENTRATION_MEMBERS
+                and (
+                    assignments.get(bound := (old.asname or old.name)) == _CONCENTRATION_MEMBERS[old.name]
+                    or (
+                        bound in aliases
+                        and all(assignments.get(target) == _CONCENTRATION_MEMBERS[old.name] for target in aliases[bound])
+                    )
+                )
+                for old in candidates
+            )
+        if len(block.body) != 1:
+            return False
+        if node.module == modern.module == "homeassistant.helpers.typing":
+            if {alias.name for alias in modern.names} != {"Undefined"}:
+                return False
+            candidates = [old for old in node.names if old.name in rule.match["names"]]
+            return bool(candidates) and all(
+                any(
+                    new.name == "Undefined" and (new.asname or new.name) == (old.asname or old.name)
+                    for new in modern.names
+                )
+                for old in candidates
+            )
+        if node.module == f"{_TRACKER_MODULE}.config_entry":
+            allowed = {_TRACKER_MODULE, f"{_TRACKER_MODULE}.entity", f"{_TRACKER_MODULE}.const"}
+            # Every imported name must be part of this migration. An unrelated
+            # missing name in the same try can still select the old import.
+            names = {"TrackerEntity", "TrackerEntityDescription", "BaseTrackerEntity",
+                     "ScannerEntity", "SourceType"}
+            if modern.module not in allowed or any(
+                alias.name not in names or (
+                    modern.module == f"{_TRACKER_MODULE}.const" and alias.name != "SourceType"
+                ) for alias in modern.names
+            ):
+                return False
+            return any(
+                old.name in rule.match["names"] and new.name == old.name
+                and (new.asname or new.name) == (old.asname or old.name)
+                for old in node.names for new in modern.names
+            )
+        return False
+
+    def _receiver(self, node: ast.AST, receiver: ast.expr, kind: str) -> bool:
+        # Type inference is flow-insensitive. A reassignment can turn a real
+        # registry into an unrelated object by the time this line runs.
+        target = receiver.target if isinstance(receiver, ast.NamedExpr) else receiver
+        if isinstance(target, ast.Name) and not self._unrebound_name(node, target.id):
+            return False
+        if self.types is None:
+            if "*" not in self.bindings:
+                self.type_imports = {
+                    key: value for key, value in self.imports.items()
+                    if (bindings := self.bindings.get(key.split(".")[0]))
+                    and len(bindings) == 1 and isinstance(bindings[0], ast.alias)
+                }
+            self.types = {
+                n: (registry, entry) for n, registry, entry in
+                _walk_typed_scopes(_REGISTRY_TYPES, self.tree, self.type_imports)
+            }
+        registry, entries = self.types.get(node, (set(), set()))
+        if kind == "registry":
+            return _dotted(receiver) in registry or (
+                isinstance(receiver, ast.Call) and _is_factory_call(
+                    _REGISTRY_TYPES, receiver, self.type_imports
+                )
+            )
+        return (
+            isinstance(target, ast.Name) and target.id in entries
+            or _yields_entry(_REGISTRY_TYPES, receiver, self.type_imports, registry)
+        )
+
+    def _previous_binding(self, test: ast.AST, expr: ast.expr) -> ast.expr:
+        if not isinstance(expr, ast.Name) or len(self.bindings.get(expr.id, ())) != 1:
+            return expr
+        guard, _ = self.parents[test]
+        while not isinstance(guard, (ast.If, ast.IfExp)) and guard in self.parents:
+            guard, _ = self.parents[guard]
+        if not isinstance(guard, ast.If):
+            return expr
+        parent, field = self.parents[guard]
+        suite = getattr(parent, field)
+        index = suite.index(guard)
+        if index and isinstance(previous := suite[index - 1], ast.Assign) and (
+            len(previous.targets) == 1 and isinstance(previous.targets[0], ast.Name)
+            and previous.targets[0].id == expr.id
+        ):
+            return previous.value
+        return expr
+
+    def _hasattr_guard(self, test: ast.expr) -> tuple[ast.expr, str] | None:
+        if not (isinstance(test, ast.Call) and isinstance(test.func, ast.Name)
+                and not test.keywords and "*" not in self.bindings):
+            return None
+        args = test.args
+        if test.func.id != "hasattr":
+            # A wrapper with no executable code beyond returning hasattr.
+            definitions = self.bindings.get(test.func.id, ())
+            if len(definitions) != 1 or definitions[0] not in self.tree.body:
+                return None
+            definition = definitions[0]
+            if not isinstance(definition, ast.FunctionDef) or definition.decorator_list or len(args) != 1:
+                return None
+            body = definition.body[1:] if ast.get_docstring(definition) else definition.body
+            if not (
+                len(definition.args.args) == len(_all_args(definition)) == 1
+                and len(body) == 1 and isinstance(body[0], ast.Return)
+                and isinstance(body[0].value, ast.Call)
+            ):
+                return None
+            test = body[0].value
+            if not (
+                isinstance(test.func, ast.Name) and test.func.id == "hasattr"
+                and len(test.args) == 2 and not test.keywords
+                and isinstance(test.args[0], ast.Name)
+                and test.args[0].id == definition.args.args[0].arg
+            ):
+                return None
+            args = [args[0], test.args[1]]
+        if "hasattr" in self.bindings or len(args) != 2 or not isinstance(args[1], ast.Constant):
+            return None
+        return args[0], args[1].value
+
+    def _positive_feature(self, test: ast.expr) -> tuple[ast.expr, str] | None:
+        if result := self._hasattr_guard(test):
+            return result
+        if isinstance(test, ast.NamedExpr):
+            return self._lookup_getattr(test.value)
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return None
+        right = test.comparators[0]
+        if isinstance(test.ops[0], ast.IsNot) and isinstance(right, ast.Constant) and right.value is None:
+            # A method is non-null on Core. The same inference is not valid for
+            # data attributes whose values can legitimately be None.
+            expr = test.left.value if isinstance(test.left, ast.NamedExpr) else self._previous_binding(test, test.left)
+            return self._lookup_getattr(expr)
+        if isinstance(test.ops[0], ast.In) and isinstance(test.left, ast.Constant):
+            expr = self._previous_binding(test, right)
+            if isinstance(expr, ast.Attribute) and expr.attr == "parameters" and (
+                isinstance(call := expr.value, ast.Call)
+                and self._stable_import(call.func) == "inspect.signature"
+                and len(call.args) == 1 and not call.keywords
+                and isinstance(method := call.args[0], ast.Attribute)
+                and method.attr == "async_update_device"
+            ):
+                return method.value, test.left.value
+        return None
+
+    def _lookup_getattr(self, expr: ast.expr) -> tuple[ast.expr, str] | None:
+        if (
+            isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+            and expr.func.id == "getattr" and "getattr" not in self.bindings
+            and "*" not in self.bindings and len(expr.args) == 3 and not expr.keywords
+            and isinstance(expr.args[1], ast.Constant)
+            and expr.args[1].value in {"async_get_device_by_identifier", "async_get_devices"}
+            and isinstance(expr.args[2], ast.Constant) and expr.args[2].value is None
+        ):
+            return expr.args[0], expr.args[1].value
+        return None
+
+    def _unrebound_name(self, use: ast.AST, name: str) -> bool:
+        if name in self.external_bindings:
+            return False
+        owners = set()
+        current = use
+        while current in self.parents:
+            current = self.parents[current][0]
+            if isinstance(current, (*_FALLBACK_SCOPES, ast.Module)):
+                owners.add(current)
+        bindings = 0
+        for binding in self.bindings.get(name, ()):
+            current = binding
+            while current in self.parents:
+                current = self.parents[current][0]
+                if isinstance(current, (ast.ClassDef, ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    bindings += current in owners
+                    break
+        return bindings == 1
+
+    def registry_fallback(self, rule: Rule, node: ast.AST) -> bool:
+        if rule.id not in _REGISTRY_FEATURES or "*" in self.bindings:
+            return False
+        feature, kind = _REGISTRY_FEATURES[rule.id]
+        for test, old, modern in _fallback_branches(node, self.parents, immediate=False):
+            result = self._positive_feature(test)
+            features = {feature}
+            if feature == "new_config_entry_id":
+                features.add("config_entry_id")
+            elif feature == "async_get_device_by_identifier":
+                features.add("async_get_devices")
+            if not result or result[1] not in features:
+                continue
+            target, capability = result
+            if capability == "new_config_entry_id" and not (
+                isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.In)
+            ):
+                continue
+            if not isinstance(target, ast.Name) or not self._unrebound_name(node, target.id) or any(
+                target.id in _branch_bindings(branch) for branch in (old, modern)
+            ):
+                continue
+            guard_kind = "entry" if capability == "config_entry_id" else "registry"
+            if not self._receiver(node, target, guard_kind):
+                continue
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                receiver = node.func.value
+                if not (
+                    isinstance(receiver, ast.Name) and self._unrebound_name(node, receiver.id)
+                    and self._receiver(node, receiver, kind)
+                ):
+                    continue
+                if guard_kind == kind and receiver.id != target.id:
+                    continue
+                if guard_kind != kind and not (
+                    node.args and _dotted(node.args[0]) == f"{target.id}.id"
+                    and any(
+                        _dotted(call.func) == _dotted(node.func)
+                        and any(k.arg in {"new_config_entry_id", "new_config_subentry_id"} for k in call.keywords)
+                        for call in _modern_calls(modern)
+                    )
+                ):
+                    continue
+                return True
+            if isinstance(node, ast.Attribute) and _dotted(node.value) == target.id:
+                return True
+        return False
+
+    def uncertainty(self, rule: Rule, node: ast.AST, symbol: str) -> str:
+        matcher = rule.match
+        if rule.id in {"device-registry-devices-mapping", "device-entry-config-entries"}:
+            current = node
+            while current in self.parents:
+                current, _ = self.parents[current]
+                if isinstance(current, ast.ExceptHandler):
+                    block, _ = self.parents[current]
+                    if (
+                        isinstance(block, ast.Try) and len(block.body) == 1
+                        and isinstance(current.type, ast.Name) and current.type.id == "AttributeError"
+                        and any(
+                            self._stable_import(call.func) == f"{_REGISTRY_MODULE}.async_entries_for_config_entry"
+                            for call in _modern_calls(block.body)
+                        )
+                    ):
+                        return "Compatibility handler can also catch errors from inside the modern API"
+                    break
+                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                    break
+        if isinstance(node, ast.Call):
+            name = _called_name(node)
+            resolved = _resolve_call_module(node, name, self.imports)
+            if resolved and resolved.startswith("homeassistant.") and (
+                not (dotted := _dotted(node.func)) or not self._unrebound_name(node, dotted.split(".")[0])
+            ):
+                return "Imported Home Assistant callable may be shadowed"
+            if matcher.get("allow_unresolved_attribute") and resolved is None:
+                if not isinstance(node.func, ast.Attribute) or not self._receiver(node, node.func.value, "registry"):
+                    return "Home Assistant device registry receiver not established"
+            if name == "DeviceInfo" and rule.id.startswith("device-info-"):
+                if resolved not in {
+                    f"{_REGISTRY_MODULE}.DeviceInfo", "homeassistant.helpers.entity.DeviceInfo",
+                }:
+                    return "Home Assistant DeviceInfo constructor not established"
+            if name == "async_get_or_create" and rule.id.startswith("device-info-"):
+                if not isinstance(node.func, ast.Attribute) or not self._receiver(node, node.func.value, "registry"):
+                    return "Home Assistant device registry receiver not established"
+            if rule.id == "async-initialize-triggers-home-assistant-start" and resolved != (
+                "homeassistant.helpers.trigger.async_initialize_triggers"
+            ):
+                return "Home Assistant trigger helper not established"
+        if matcher["type"] == "attr_access_typed" or (
+            matcher["type"] == "attr_access" and rule.id == "device-entry-primary-config-entry"
+        ):
+            if not self._receiver(node, node.value, "entry"):
+                return "Home Assistant DeviceEntry receiver not established"
+        if matcher["type"] == "attr" and rule.id.startswith("device-tracker-"):
+            current = node
+            while current in self.parents:
+                current, _ = self.parents[current]
+                if isinstance(current, ast.ClassDef):
+                    classes = {cls.name: cls for cls in self.tree.body if isinstance(cls, ast.ClassDef)}
+                    candidates = [current]
+                    for base in current.bases:
+                        if isinstance(base, ast.Name) and base.id in classes:
+                            candidates.append(classes[base.id])
+                    if not any(
+                        (resolved := self._stable_import(base))
+                        and resolved.startswith(f"{_TRACKER_MODULE}.")
+                        and resolved.rsplit(".", 1)[-1] in matcher["in_class_base"]
+                        for cls in candidates for base in cls.bases
+                    ):
+                        return "Home Assistant tracker base class not established"
+                    break
+        if matcher["type"] == "classbase" and rule.origin in {"core-ast", "manual"}:
+            if not any(
+                (resolved := self._stable_import(base))
+                and resolved.startswith("homeassistant.") and resolved.endswith(f".{symbol}")
+                for base in node.bases
+            ):
+                return "Home Assistant base class not established"
+        return ""
+
+
 def match_source(
-    path: str, source: str | bytes, rules: Iterable[Rule], stats: ScanStats | None = None
+    path: str, source: str | bytes, rules: Iterable[Rule], stats: ScanStats | None = None,
+    *, _entity_scan: _EntityMemberScan | None = None,
+    _version_symbols: dict[str, str] | None = None,
 ) -> list[Finding]:
     """Parse ``source`` and return every finding for ``rules``.
 
@@ -1550,8 +3242,16 @@ def match_source(
         stats.files_scanned += 1
 
     imports = build_import_map(tree)
-    seen: set[tuple[str, str, int]] = set()
+    hits: dict[tuple[str, int], Finding] = {}
+    evidence = None
     findings: list[Finding] = []
+
+    rules = list(rules)
+    entity_scan = _entity_scan if _entity_scan is not None else _EntityMemberScan(rules)
+    if entity_scan.rules:
+        entity_scan.collect(path, tree)
+        if _entity_scan is None:
+            findings.extend(entity_scan.findings())
 
     for rule in rules:
         matcher = rule.match
@@ -1563,23 +3263,315 @@ def match_source(
         needles = _needles(matcher)
         if needles and not any(needle in source for needle in needles):
             continue
-        for line, symbol in handler(matcher, tree, imports):
-            key = (rule.id, path, line)
-            if key in seen:
+        notice_line = (
+            _icloud3_yaml_notice_line(tree)
+            if rule.id == "legacy-device-tracker-platform"
+            and PurePosixPath(path).parts[-3:]
+            == ("custom_components", "icloud3", "device_tracker.py")
+            else None
+        )
+        for node, symbol in handler(matcher, tree, imports):
+            line = node.lineno
+            if line == notice_line:
                 continue
-            seen.add(key)
-            findings.append(
-                Finding(
+            if evidence is None:
+                evidence = _MatchEvidence(
+                    tree, imports, path=path, version_symbols=_version_symbols,
+                )
+            if (
+                evidence.inactive(node, rule) or evidence.paired_fallback(rule, node)
+                or evidence.registry_fallback(rule, node)
+            ):
+                continue
+            key = rule.id, line
+            uncertainty = evidence.uncertainty(rule, node, symbol)
+            if key not in hits or (hits[key].uncertainty and not uncertainty):
+                hits[key] = Finding(
                     rule_id=rule.id,
                     breaks_in=normalise_version(rule.breaks_in),
                     file=path,
                     line=line,
                     confidence=rule.confidence,
                     symbol=symbol,
+                    uncertainty=uncertainty,
+                )
+
+    findings.extend(hits.values())
+    findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+    return findings
+
+
+_PEP440_PRE_MAP = {
+    "a": 1,
+    "alpha": 1,
+    "b": 2,
+    "beta": 2,
+    "c": 3,
+    "pre": 3,
+    "preview": 3,
+    "rc": 3,
+}
+_PEP440_RE = re.compile(
+    r"""^\s*v?
+    (?:(?P<epoch>[0-9]+)!)?
+    (?P<release>[0-9]+(?:\.[0-9]+)*)
+    (?P<pre>[-_.]?(?P<pre_l>alpha|a|beta|b|preview|pre|rc|c)[-_.]?(?P<pre_n>[0-9]+)?)?
+    (?P<post>(?:-(?P<post_n1>[0-9]+))|(?:[-_.]?(?P<post_l>post|rev|r)[-_.]?(?P<post_n2>[0-9]+)?))?
+    (?P<dev>[-_.]?dev[-_.]?(?P<dev_n>[0-9]+)?)?
+    (?:\+(?P<local>[a-z0-9]+(?:[._-][a-z0-9]+)*))?
+    \s*$""",
+    re.VERBOSE | re.IGNORECASE,
+)
+_PEP440_WILDCARD_RE = re.compile(
+    r"^\s*v?(?:(?P<epoch>[0-9]+)!)?(?P<prefix>[0-9]+(?:\.[0-9]+)*)\.\*\s*$",
+    re.IGNORECASE,
+)
+_REQ_HEAD_RE = re.compile(
+    r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*(?:\[[^\]]*\])?\s*(.*)$"
+)
+_SPEC_CLAUSE_RE = re.compile(r"^\s*(===|==|~=|<=|>=|<|>|!=)\s*(.+?)\s*$")
+_HARD_CONFLICT_OPS = frozenset({"==", "===", "<", "<=", "~="})
+
+
+@dataclass(frozen=True)
+class _Pep440Version:
+    epoch: int
+    release_raw: tuple[int, ...]
+    cmp_key: tuple[Any, ...]
+    local_key: tuple[tuple[int, int | str], ...] | None
+
+
+def normalize_package_name(name: str) -> str:
+    """Normalize a Python distribution name per PEP 503."""
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def parse_pep440_version(raw: str) -> _Pep440Version | None:
+    """Parse a PEP 440 version string into a comparable key using stdlib only."""
+    match = _PEP440_RE.match(raw)
+    if not match:
+        return None
+    epoch = int(match.group("epoch") or 0)
+    release_raw = tuple(int(part) for part in match.group("release").split("."))
+    stripped = list(release_raw)
+    while stripped and stripped[-1] == 0:
+        stripped.pop()
+    pre_l = match.group("pre_l")
+    post_group = match.group("post")
+    dev_group = match.group("dev")
+    if pre_l is None and post_group is None and dev_group is not None:
+        pre_tag = (0, 0, 0)
+    elif pre_l is None:
+        pre_tag = (2, 0, 0)
+    else:
+        pre_tag = (1, _PEP440_PRE_MAP[pre_l.lower()], int(match.group("pre_n") or 0))
+    if post_group is None:
+        post_tag = (0, 0)
+    else:
+        post_num = match.group("post_n1") or match.group("post_n2") or "0"
+        post_tag = (1, int(post_num))
+    dev_tag = (1, 0) if dev_group is None else (0, int(match.group("dev_n") or 0))
+    local_raw = match.group("local")
+    local_key = (
+        tuple(
+            (0, int(part)) if part.isdigit() else (1, part.lower())
+            for part in re.split(r"[._-]", local_raw)
+        )
+        if local_raw
+        else None
+    )
+    cmp_key = (epoch, tuple(stripped), pre_tag, post_tag, dev_tag)
+    return _Pep440Version(epoch, release_raw, cmp_key, local_key)
+
+
+def _match_wildcard_prefix(
+    core: _Pep440Version, spec_epoch: int, prefix: tuple[int, ...]
+) -> bool:
+    if core.epoch != spec_epoch:
+        return False
+    padded = core.release_raw + (0,) * max(0, len(prefix) - len(core.release_raw))
+    return padded[: len(prefix)] == prefix
+
+
+def _parse_requirement(raw: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """Parse ``pkg[extras] op ver,...`` skipping markers, URLs, and unpinned names."""
+    text = raw.strip()
+    if not text or ";" in text or "@" in text or "://" in text or text.startswith("-"):
+        return None
+    head = _REQ_HEAD_RE.match(text)
+    if not head:
+        return None
+    pkg = normalize_package_name(head.group(1))
+    spec_part = head.group(2).strip()
+    if "[" in spec_part or "]" in spec_part:
+        return None
+    if spec_part.startswith("(") and spec_part.endswith(")"):
+        spec_part = spec_part[1:-1].strip()
+    if not spec_part:
+        return None
+
+    clauses: list[tuple[str, str]] = []
+    for raw_clause in spec_part.split(","):
+        clause = raw_clause.strip()
+        if not clause:
+            return None
+        match = _SPEC_CLAUSE_RE.match(clause)
+        if not match:
+            return None
+        op, ver_str = match.group(1), match.group(2).strip()
+        if op == "===":
+            clauses.append((op, ver_str))
+            continue
+        if ver_str.endswith(".*"):
+            if op not in ("==", "!=") or not _PEP440_WILDCARD_RE.match(ver_str):
+                return None
+            clauses.append((op, ver_str))
+            continue
+        parsed = parse_pep440_version(ver_str)
+        if parsed is None or (op == "~=" and len(parsed.release_raw) < 2):
+            return None
+        clauses.append((op, ver_str))
+    return pkg, clauses
+
+
+def _clause_excludes_core(
+    op: str, ver_str: str, core: _Pep440Version, core_raw: str
+) -> bool:
+    if op not in _HARD_CONFLICT_OPS:
+        return False
+    if op == "===":
+        return core_raw.strip().lower() != ver_str.strip().lower()
+    if op == "==" and ver_str.endswith(".*"):
+        wm = _PEP440_WILDCARD_RE.match(ver_str)
+        if not wm:
+            return False
+        spec_epoch = int(wm.group("epoch") or 0)
+        prefix = tuple(int(part) for part in wm.group("prefix").split("."))
+        return not _match_wildcard_prefix(core, spec_epoch, prefix)
+    spec = parse_pep440_version(ver_str)
+    if spec is None:
+        return False
+    if op == "==":
+        if spec.local_key is not None:
+            return (core.cmp_key, core.local_key or ()) != (spec.cmp_key, spec.local_key)
+        return core.cmp_key != spec.cmp_key
+    if op == "<":
+        return not (core.cmp_key < spec.cmp_key)
+    if op == "<=":
+        return not (core.cmp_key <= spec.cmp_key)
+    if op == "~=":
+        prefix = spec.release_raw[:-1]
+        return core.cmp_key < spec.cmp_key or not _match_wildcard_prefix(
+            core, spec.epoch, prefix
+        )
+    return False
+
+
+def _requirement_conflicts(clauses: list[tuple[str, str]], core_ver_raw: str) -> bool:
+    """True when a hard specifier clause provably excludes ``core_ver_raw``."""
+    core = parse_pep440_version(core_ver_raw)
+    if core is None:
+        return any(
+            op == "===" and core_ver_raw.strip().lower() != ver.strip().lower()
+            for op, ver in clauses
+        )
+    return any(_clause_excludes_core(op, ver, core, core_ver_raw) for op, ver in clauses)
+
+
+def _manifest_requirement_line(text: str, requirement: str) -> int:
+    for needle in (json.dumps(requirement), requirement, '"requirements"'):
+        offset = text.find(needle)
+        if offset != -1:
+            return text.count("\n", 0, offset) + 1
+    return 1
+
+
+def match_manifest_source(
+    path: str,
+    source: str | bytes,
+    rules: Iterable[Rule],
+    stats: ScanStats | None = None,
+) -> list[Finding]:
+    """Check one component ``manifest.json`` against ``manifest_requirement`` rules.
+
+    Does not increment ``stats.files_scanned`` so existing Python/JS coverage
+    counts remain unchanged. Invalid JSON, non-dict payloads, unpinned packages,
+    ``>=``/standalone ``!=``, and PEP 508 environment markers are ignored.
+    """
+    _ = stats  # kept for signature parity with match_source and match_js_source
+    if isinstance(source, bytes):
+        try:
+            text = source.decode("utf-8")
+        except UnicodeDecodeError:
+            return []
+    else:
+        text = source
+
+    manifest_rules = [
+        rule
+        for rule in rules
+        if rule.match
+        and rule.match.get("type") == "manifest_requirement"
+        and _file_allowed(rule.match, path)
+    ]
+    if not manifest_rules:
+        return []
+
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    requirements = payload.get("requirements")
+    if not isinstance(requirements, list):
+        return []
+
+    parsed_reqs: list[tuple[str, str, list[tuple[str, str]]]] = []
+    for entry in requirements:
+        if not isinstance(entry, str):
+            continue
+        parsed = _parse_requirement(entry)
+        if parsed is not None:
+            parsed_reqs.append((entry.strip(), parsed[0], parsed[1]))
+    if not parsed_reqs:
+        return []
+
+    findings: list[Finding] = []
+    seen: set[tuple[str, int, str]] = set()
+    for rule in manifest_rules:
+        raw_constraints = rule.match.get("constraints") if rule.match else None
+        if not isinstance(raw_constraints, dict) or not raw_constraints:
+            continue
+        constraints = {
+            normalize_package_name(pkg): ver.strip()
+            for pkg, ver in raw_constraints.items()
+            if isinstance(pkg, str) and isinstance(ver, str) and ver.strip()
+        }
+        if not constraints:
+            continue
+        breaks_in = normalise_version(rule.breaks_in)
+        for req_text, pkg, clauses in parsed_reqs:
+            core_ver = constraints.get(pkg)
+            if not core_ver or not _requirement_conflicts(clauses, core_ver):
+                continue
+            line = _manifest_requirement_line(text, req_text)
+            key = (rule.id, line, req_text)
+            if key in seen:
+                continue
+            seen.add(key)
+            findings.append(
+                Finding(
+                    rule_id=rule.id,
+                    breaks_in=breaks_in,
+                    file=path,
+                    line=line,
+                    confidence=rule.confidence,
+                    symbol=req_text,
+                    uncertainty="",
                 )
             )
-
-    findings.sort(key=lambda f: (f.file, f.line, f.rule_id))
+    findings.sort(key=lambda f: (f.file, f.line, f.rule_id, f.symbol))
     return findings
 
 
@@ -1588,6 +3580,7 @@ def scan_sources(
     javascript: Iterable[tuple[str, str]],
     rules: Iterable[Rule],
     stats: ScanStats | None = None,
+    manifest_sources: Iterable[tuple[str, str]] = (),
 ) -> list[Finding]:
     """Every finding for one repository's Python and JavaScript.
 
@@ -1598,17 +3591,47 @@ def scan_sources(
     verdict whichever side looked at it.
     """
     rules = list(rules)
-    findings = [
-        finding
-        for path, source in python
-        for finding in match_source(path, source, rules, stats)
-    ]
+    python_files = list(python)
+    version_symbols: dict[str, dict[str, str]] = {}
+    for path, source in python_files:
+        text = source.decode("utf-8", "ignore") if isinstance(source, bytes) else source
+        if "MAJOR_VERSION" not in text and "AwesomeVersion" not in text:
+            continue
+        try:
+            tree = ast.parse(text, filename=path)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            continue
+        parts = path.split("/", 2)
+        scope = parts[1] if len(parts) == 3 and parts[0] == "custom_components" else ""
+        imports = build_import_map(tree)
+        bindings, _ = _source_context(ast.walk(tree))
+        if found := _extract_version_symbols(path, tree, imports, bindings):
+            version_symbols.setdefault(scope, {}).update(found)
+    scans: dict[str, _EntityMemberScan] = {}
+    findings: list[Finding] = []
+    for path, source in python_files:
+        # Cross-component dependencies may not be installed. Keep project
+        # resolution scoped to the same component in every scanner.
+        parts = path.split("/", 2)
+        scope = parts[1] if len(parts) == 3 and parts[0] == "custom_components" else ""
+        if scope not in scans:
+            scans[scope] = _EntityMemberScan(rules)
+        findings.extend(
+            match_source(
+                path, source, rules, stats,
+                _entity_scan=scans[scope], _version_symbols=version_symbols.get(scope),
+            )
+        )
+    for scan in scans.values():
+        findings.extend(scan.findings())
     js_findings = [
         finding
         for path, text in javascript
         for finding in match_js_source(path, text, rules, stats)
     ]
     findings.extend(dedupe_js_findings(js_findings))
+    for path, text in manifest_sources:
+        findings.extend(match_manifest_source(path, text, rules, stats))
     return findings
 
 

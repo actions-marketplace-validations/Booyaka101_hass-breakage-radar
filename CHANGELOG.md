@@ -4,7 +4,204 @@ All notable changes to Breakage Radar. Versions follow
 [semver](https://semver.org/); the `custom_components/breakage_radar/manifest.json`
 and `pyproject.toml` versions always agree (enforced by a test).
 
-## Unreleased
+## 1.27.1 - 2026-12-12
+
+- **Upgrade blockers binary sensor (`custom_components/breakage_radar/binary_sensor.py`, `README.md`)**: Report `unknown` (`available=True`, `is_on=None`) instead of `unavailable` when a scan succeeds with zero target blockers under limited coverage, keeping `unavailable` for active scans, download failures, and stale or failed checks, and document all four states in `README.md`. (#109, #113)
+- **Minification detection & sourcemap sharing (`custom_components/breakage_radar/rules_engine.py`, `tools/rules_engine.py`, `custom_components/breakage_radar/scanner.py`, `tools/scan.py`)**: Bump `ENGINE_VERSION` to `24` (synced byte-for-byte), strip inline `data:...;base64,...` and quoted `data:image/svg+xml,...` payloads in `looks_minified_js()` so unminified cards with embedded assets such as `hass-shutter-card` scan cleanly, and share sourcemap path/payload extraction across local and crawler scans. (#110, #113)
+- **Full panel coverage view & sensor clarity (`custom_components/breakage_radar/sensor.py`, `custom_components/breakage_radar/frontend/breakage-radar-panel.js`)**: Clarify `coverage_summary` so `public_index_only` explicitly reads `public index only (not checked locally)` while preserving the 4-attribute recorder cap on `UpgradePreviewSensor`, and render the complete `coverage_counts` breakdown and uncapped `unchecked_details` table in the Breakage Radar sidebar panel. (#112, #113)
+- **Reduced minified card coverage gaps (`tools/scan.py`, `tools/build_index.py`, `custom_components/breakage_radar/discovery.py`, `report.py`, `coordinator.py`)**: Bump `SCAN_VERSION` to `5`, add `.map` / `sourceMappingURL` sourcemap extraction and `minified_safe` JS fallback parity to `tools/scan.py`, promote plugin repos whose unminified source tree covers committed build bundles (`source_verified`) to `clean_cards`, and read `.storage/hacs.repositories` locally to disambiguate colliding card names against `ambiguous_clean_cards`. (#111, #113)
+
+## 1.27.0 - 2026-12-11
+
+- Core dependency constraint pre-flight (`tools/rules_engine.py`, `tools/extract_rules.py`, `tools/check_local.py`, `tools/scan.py`, `custom_components/breakage_radar/scanner.py`): bump `ENGINE_VERSION` to `23` (synced byte-for-byte), add stdlib PEP 440 hard-pin conflict checking (`manifest_requirement`) and `extract_package_constraints()` for `homeassistant/package_constraints.txt`, and wire `manifest.json` scanning across CLI, crawler, and local HA scans. (#108)
+- Frontend rule extractor and confirmed component removals (`tools/extract_frontend_rules.py`, `data/manual_rules.json`): add stdlib extractor for `home-assistant/frontend` `@deprecated` JSDoc and `console.warn` signals, plus `minified_safe` `custom_element` rules for `mwc-progress-bar`, `ha-textfield`/`ha-outlined-text-field`, `ha-md-list`/`ha-md-list-item`, and `ha-list`/`ha-list-item`/`ha-check-list-item`/`ha-radio-list-item`. (#108)
+- Household blast radius, live log correlation, and opt-in sidebar panel (`custom_components/breakage_radar/`): add read-only registry `impact.py`, in-memory `system_log_event` correlation (`log_correlator.py`), admin-gated `breakage_radar/get_report` WebSocket API, and opt-in zero-build `<breakage-radar-panel>` UI (`CONF_SIDEBAR_PANEL`, default `false`). (#108)
+
+## 1.26.0 - 2026-12-11
+
+- Engine v22 and extractor accuracy fixes (`tools/rules_engine.py`, `tools/extract_rules.py`, `data/manual_rules.json`): wire `deprecated_substitute` into `derive_matcher()`, emit module-pinned `classbase` rules (rescuing `InfraredEntity`), reject wrapper-variable prose rules (`core-prose-what`), add `retained_date` and `retain_reason` to `retain_vanished()`, unwrap `ast.NamedExpr` walrus receivers, support scoped non-property methods and `functools.partial`/`async_add_executor_job` `hass` calls, add `minified_safe` and declarative `js` matchers, and add 19 PEP 594 Python 3.12-3.14 removed stdlib module rules. (#107)
+- Developer CI, codemods, and log replay (`tools/check_local.py`, `tools/codemods.py`, `tools/log_replay.py`, `action.yml`, `.pre-commit-hooks.yaml`, `guides/for-integration-authors.md`): sync limits (`MAX_FILES = 600`, `TEST_DIRECTORIES` exclusion) with `scanner.py`/`scan.py`; add `--format sarif` / `--sarif-out`, `--diff-base`, inline `# breakage-radar: ignore[...]`, hash-keyed `--baseline` / `--write-baseline`, `[tool.breakage-radar]` config, deterministic `--diff` / `--fix` codemods, `tools/log_replay.py`, Action `outputs:`, and pre-commit hook support. (#107)
+- Home Assistant integration upgrades (`custom_components/breakage_radar/`): treat invalid UTF-8 card files as unparsed instead of replacing bytes, fix combined suppress + rescan in `ManageWarningsRepairFlow`, expand card discovery to `.storage/lovelace_resources` and `www/` with `.js.gz`/`.js.map` and `minified_safe` scanning, correlate Core and HACS/Marketplace `update.*` entities, upgrade `preview_target` to a `SelectSelector`, make individual Repairs fixable with secret-scrubbed GitHub issue drafts, add `breakage_radar.check_domain`, add `binary_sensor.breakage_radar_upgrade_blockers`, and persist `_scan_cache` across restarts via `Store`. (#107)
+- Public board and upstream intelligence (`tools/upstream.py`, `tools/build_index.py`, `tools/feed.py`, `.github/workflows/crawl.yml`): query `is:pr` alongside `is:issue` (`fix_pr`), keep `pushed_at` and `default_branch`, add bounded body fallback search, fix delisted-plugin `clean` overcounts, split `clean_cards` vs `unverified_minified_cards`, publish `docs/rules-history.json` and `docs/badges.json`, add `Replacement:` guidance to `feed.xml` plus `build_json_feed()`, and add `file#Lline` permalinks, upstream badges, opt-in Draft GitHub Issue buttons, Rule Explorer, and client-side "My Installed Stack" / "Safe to Upgrade" filters to `docs/index.html`. (#107)
+
+## 1.25.0 - 2026-12-06
+
+- Expose snooze and ignore management as Home Assistant actions (`breakage_radar.snooze`, `breakage_radar.unsnooze`, `breakage_radar.ignore`, `breakage_radar.unignore`) registered during domain setup (`async_setup`), with `SupportsResponse.OPTIONAL`, translated `ServiceValidationError` checks, and `services.yaml` selectors for automations and Home Assistant's MCP server. (#104, #105)
+
+## 1.24.7 - 2026-12-04
+
+- Make the Breakage Radar summary Repair actionable: clicking it in **Settings -> System -> Repairs** now opens a dialog to permanently ignore selected integrations/cards, snooze selected ones for 1 to 6 months, or trigger a fresh rescan to clear anything already fixed. (#102, #103)
+
+## 1.24.6 - 2026-12-04
+
+- Claim the config flow `unique_id` only on submit with `raise_on_progress=False`, preventing an abandoned setup dialog from trapping retries in `already_in_progress`. (#100, #101)
+
+## 1.24.5 - 2026-12-03
+
+- Fold `Last full local scan` into attributes on `Last checked` (`last_full_local_scan`, `coverage_state`, `reason`) and remove the standalone `last_complete_check` entity (including cleaning up existing entity registry entries on load) so HACS setups with minified cards no longer get a permanently-`unknown` diagnostic entity. (#93, #99)
+- Add `Only report deadlines within` (`report_window_days`) and temporary per-integration/card snoozing (`snooze_domains` + `snooze_days`) in integration options. (#98, #99)
+
+## 1.24.4 - 2026-12-03
+
+- Show immediate in-page feedback when a scan starts: add a diagnostic `Scan in progress` binary sensor, disable `Scan now` while a scan is running, and switch `Upgrade preview`, `Next step`, `Target blockers`, and `Scan comparison` to their checking states right away. (#97)
+
+## 1.24.3 - 2026-12-03
+
+- Recognise annotated and aliased `UnitOfDensity`/`UnitOfRatio` concentration fallbacks, `Undefined` -> `UNDEFINED` `ImportError` fallbacks, and component-local Home Assistant version constants (such as `HA_VERSION = (MAJOR_VERSION, MINOR_VERSION)`) in older-version guards. (#91, #96)
+
+## 1.24.2 - 2026-12-03
+
+- Add a `reason` attribute on the `Last full local scan` diagnostic sensor explaining why it is blank or behind `Last checked` (for example, when coverage is limited by minified or compressed card bundles). (#93, #94)
+
+## 1.24.1 - 2026-12-03
+
+- Require a current, verified match in installed code before opening a Repair or showing a confirmed Upgrade Preview blocker. Public-index-only and ambiguous matches remain visible for review. (#91)
+- Skip recognised older-version compatibility fallbacks while still reporting reachable deprecated uses.
+- Keep previously verified Repairs marked for recheck after incomplete scans, without carrying them over to a known newer integration version or opening duplicate alerts.
+
+## 1.24.0 - 2026-12-03
+
+- Make it easier to find the full list of coverage gaps from Upgrade Preview. (#87)
+- Add an Upgrade Flight Plan checklist for current target blockers and cards to test manually.
+- Opt in to experimental scan comparison to compare a saved local scan with a later recheck without treating unavailable evidence as a fix.
+
+## 1.23.2 - 2026-12-02
+
+- Show what Upgrade Preview could check when some integrations or cards cannot
+  be verified locally. Public index matches are labeled separately and do not
+  clear installed-copy Repairs. (#85)
+- Count compressed card bundles as unchecked, even when an uncompressed script
+  is present alongside them.
+- Keep cards unchecked when their public index entry reports zero files scanned,
+  and list the biggest coverage gaps first.
+- Check up to 600 Python files per integration and distinguish the file-count
+  limit from the per-file byte limit.
+
+## 1.23.1 - 2026-12-02
+
+- Detect deprecated climate and water heater entity members, including the five
+  Hubspace 8.4.0 warnings for Home Assistant 2027.11. The scanner follows
+  classes and mixins within each integration without flagging unrelated
+  members with the same names. (#82)
+- Default the GitHub Action to Python 3.14 so it can parse the same newer
+  syntax as the crawler. The Python override is still available.
+
+## 1.23.0 - 2026-12-02
+
+- Add a native Upgrade Preview and Scan now button to the Breakage Radar
+  service page. Preview the next stable Home Assistant release or choose a
+  target without changing the Repairs alert window. See what to do next on
+  the same page when a check cannot finish.
+- Separate the latest check from the last complete one, and show which
+  components could not be checked alongside target blocker evidence.
+- Keep existing Repairs open when a partial scan cannot verify the component,
+  and show the installed version and next step in individual warnings.
+- Add an optional sidebar dashboard using built-in Home Assistant cards. It
+  puts the verdict, target, and next action first and links to blocker evidence,
+  unchecked components, and scan history.
+
+## 1.22.2 - 2026-12-02
+
+- Recognize guarded compatibility fallbacks for the device registry and
+  Astral observer APIs without suppressing unguarded deprecated calls
+  ([#76](https://github.com/Booyaka101/hass-breakage-radar/issues/76)).
+
+## 1.22.1 - 2026-12-02
+
+- Stop flagging iCloud3's old YAML configuration notice as a Home Assistant
+  2027.5 blocker. Legacy tracker setup that still does work remains flagged
+  ([#75](https://github.com/Booyaka101/hass-breakage-radar/issues/75)).
+
+## 1.22.0 - 2026-11-29
+
+Integration and card authors can gate CI on a specific Home Assistant release
+with `fail-on: target` and `target-version`. Later removals remain visible as
+warnings. The same policy is available in the local checker and works with
+`require-complete` to reject incomplete source scans. The terminal and GitHub
+summary explain why each finding blocks or warns, and JSON records the selected
+target and the original deadline label.
+
+## 1.21.0 - 2026-11-27
+
+Repairs now distinguishes an upstream issue closure from evidence that a fix
+shipped. When Radar scans a newer tag and does not detect a finding from the
+installed integration, Repairs can link to that tag without clearing the
+installed-copy warning. Tag evidence appears as the crawler revisits repositories.
+
+The README now explains how to install from Marketplace on Home Assistant
+2026.11 and newer, and shows the updated Repairs dialogs.
+
+## 1.20.0 - 2026-11-24
+
+The local checker no longer counts files as scanned when the selected rules
+have no matchers for their language. JSON reports these files under
+`skipped.no_matchers`, and `--require-complete` rejects the resulting partial
+scan without hiding findings from the language that was checked.
+
+JavaScript and TypeScript files that are not valid UTF-8 are reported as skipped
+instead of scanned. GitHub job summaries show coverage gaps, and the action's
+new `require-complete` input makes partial scans fail when explicitly enabled.
+
+## 1.19.0 - 2026-11-15
+
+### Local scan cache notices individual file changes
+
+The integration and card scan cache now keys on each file's path and metadata,
+not only total size and the newest timestamp. Same-size edits to older files
+and renamed files or integration directories could previously reuse stale
+findings, including outdated file paths. Unchanged source still uses the cache.
+Results with file read/parse failures or unreadable directories are retried rather
+than cached, so restored access does not require a source edit to take effect.
+An installed integration or card with no source files is unknown, never clean.
+
+### JSON reports for the author-facing checker
+
+`breakage-radar-check --format json` emits a schema-versioned report for scripts
+and CI, including findings, blocking decisions, scan counts and an explicit
+`complete` flag. Logs remain on stderr and exit policies are unchanged.
+
+### Opt-in complete-scan gate and reliable coverage reporting
+
+`--require-complete` exits 2 for partial source scans, regardless of `--fail-on`,
+while preserving any findings in the report. Default finding policies are unchanged.
+The checker counts unreadable directory visits instead of silently treating them
+as complete, prunes vendor and hidden directories before walking, and labels
+partial text results incomplete rather than "OK". Malformed rule payloads, duplicate
+rule ids and invalid negative windows fail with an input diagnostic instead of a
+traceback or misleading verdict. Clean GitHub checks now also write a job summary.
+
+## 1.18.0 - 2026-11-07
+
+### Offline target-release upgrade report
+
+`python -m tools.upgrade_report <diagnostics.json> --target-version 2026.12`
+groups saved findings by a target Home Assistant release, including already
+overdue findings. Text and JSON outputs preserve source and version evidence,
+identify coverage gaps, and optionally compare observations with `--previous`.
+Missing findings are not claimed as fixes, and no known findings is not a
+compatibility guarantee. This helper makes no network requests or changes to HA.
+
+Coverage diagnostics now retain per-component local scan status and unreadable
+directory counts, plus card parse and size-cap skips. Older exports with missing
+coverage are treated as incomplete. The helper checks timezone-aware index dates
+against a configurable seven-day freshness limit, counts repeated matches when
+comparing exports, and treats previous-export gaps as incomplete comparisons.
+Invalid previous exports and duplicate JSON keys are rejected. Terminal output
+escapes control characters and works with ASCII-only console encodings.
+
+Scan completion times, index-generation context, scan-time discovered versions,
+and live coordinator health are included in diagnostics. The helper checks local
+scan age separately (one day by default) and detects inconsistent metadata.
+Historical baselines are not considered incomplete solely due to age. Duplicate
+comparisons now match unchanged locations before allowing line moves.
+
+A background scan no longer rolls back a newer fetched index when they overlap.
+Retained findings keep their scan-time discovered version, and cards no longer
+inherit versions from same-named integrations. Alert thresholds are unchanged.
+
+Background scan completion also preserves a failed index-refresh state until a
+fetch succeeds. Text comparisons list newly and no-longer-observed findings with
+locations and explicitly label incomplete comparisons, rather than only counts.
 
 ## 1.17.3 - 2026-10-22
 

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import voluptuous as vol
+from homeassistant import const as ha_const
 from homeassistant.config_entries import (
     ConfigEntry,
     ConfigFlow,
@@ -23,10 +25,23 @@ from .const import (
     ALERT_WINDOW_DAYS,
     CONF_ALERT_WINDOW_DAYS,
     CONF_IGNORED_DOMAINS,
+    CONF_PREVIEW_TARGET,
+    CONF_REPORT_WINDOW_DAYS,
+    CONF_SCAN_COMPARISON,
+    CONF_SIDEBAR_PANEL,
+    CONF_SNOOZE_DAYS,
+    CONF_SNOOZE_DOMAINS,
+    CONF_SNOOZED_DOMAINS,
     DOMAIN,
     INDEX_URL,
     NAME,
+    REPORT_WINDOW_CHOICES,
+    REPORT_WINDOW_DAYS,
+    SNOOZE_DAYS_CHOICES,
+    SNOOZE_DAYS_DEFAULT,
 )
+from .preview import next_stable, valid_target
+from .rules_engine import normalise_version, parse_version
 
 
 class BreakageRadarConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -38,10 +53,11 @@ class BreakageRadarConfigFlow(ConfigFlow, domain=DOMAIN):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Confirm and create the single entry."""
-        await self.async_set_unique_id(DOMAIN)
-        self._abort_if_unique_id_configured()
-
         if user_input is not None:
+            # Claim the unique ID only on submit so an abandoned confirmation
+            # dialog never leaves a stuck in-progress flow blocking retries.
+            await self.async_set_unique_id(DOMAIN, raise_on_progress=False)
+            self._abort_if_unique_id_configured()
             return self.async_create_entry(title=NAME, data={})
 
         return self.async_show_form(
@@ -58,11 +74,20 @@ class BreakageRadarConfigFlow(ConfigFlow, domain=DOMAIN):
 class BreakageRadarOptionsFlow(OptionsFlow):
     """How far ahead a deadline is worth its own notification, and what to skip."""
 
-    def _ignorable_domains(self) -> list[str]:
-        """What the ignore list offers: affected domains, plus what is ignored.
+    def _active_snoozes(self) -> dict[str, str]:
+        today_iso = datetime.now(UTC).date().isoformat()
+        raw = self.config_entry.options.get(CONF_SNOOZED_DOMAINS) or {}
+        return {
+            domain: until
+            for domain, until in raw.items()
+            if isinstance(domain, str) and isinstance(until, str) and until > today_iso
+        }
 
-        An ignored domain is dropped from the report, so without the union it
-        would disappear from the very picker that ignores it.
+    def _ignorable_domains(self) -> list[str]:
+        """What the ignore/snooze pickers offer: affected domains, plus existing entries.
+
+        An ignored or snoozed domain is dropped from the report, so without the
+        union it would disappear from the very picker that manages it.
         """
         coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
         report = getattr(coordinator, "data", None) or {}
@@ -72,23 +97,84 @@ class BreakageRadarOptionsFlow(OptionsFlow):
                 *report.get("affected_domains", []),
                 *report.get("affected_cards", []),
                 *ignored,
+                *self._active_snoozes(),
             }
         )
+
+    def _preview_target_options(self, current_value: str) -> list[str]:
+        """Build upcoming Home Assistant release options for the target picker."""
+        coordinator = self.hass.data.get(DOMAIN, {}).get(self.config_entry.entry_id)
+        report = getattr(coordinator, "data", None) or {}
+        running = getattr(ha_const, "__version__", "") or report.get("index_core_version", "")
+        seed = next_stable(running)
+        if not valid_target(seed):
+            today = datetime.now(UTC).date()
+            seed = f"{today.year}.{today.month}"
+
+        candidates: set[str] = set()
+        cursor = seed
+        for _ in range(6):
+            if valid_target(cursor):
+                candidates.add(cursor)
+            cursor = next_stable(cursor)
+        if core_update := report.get("core_update_version"):
+            normalized = normalise_version(str(core_update))
+            if valid_target(normalized):
+                candidates.add(normalized)
+        for group in report.get("schedule") or ():
+            release = str(group.get("release") or "")
+            if valid_target(release):
+                candidates.add(release)
+        if current_value and valid_target(current_value.strip()):
+            candidates.add(current_value.strip())
+        return sorted(candidates, key=parse_version)
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        errors = {}
+        active_snoozes = self._active_snoozes()
         if user_input is not None:
-            return self.async_create_entry(
-                data={
-                    CONF_ALERT_WINDOW_DAYS: int(user_input[CONF_ALERT_WINDOW_DAYS]),
-                    CONF_IGNORED_DOMAINS: user_input.get(CONF_IGNORED_DOMAINS) or [],
+            target = user_input.get(CONF_PREVIEW_TARGET, "").strip()
+            if target and not valid_target(target):
+                errors[CONF_PREVIEW_TARGET] = "invalid_preview_target"
+            else:
+                report_window = int(user_input.get(CONF_REPORT_WINDOW_DAYS, REPORT_WINDOW_DAYS))
+                snooze_days = int(user_input.get(CONF_SNOOZE_DAYS, SNOOZE_DAYS_DEFAULT))
+                until = (datetime.now(UTC).date() + timedelta(days=snooze_days)).isoformat()
+                selected_snoozes = user_input.get(CONF_SNOOZE_DOMAINS) or []
+                snoozed = {
+                    domain: active_snoozes.get(domain, until)
+                    for domain in selected_snoozes
                 }
-            )
+                return self.async_create_entry(
+                    data={
+                        CONF_ALERT_WINDOW_DAYS: int(user_input[CONF_ALERT_WINDOW_DAYS]),
+                        **({CONF_REPORT_WINDOW_DAYS: report_window} if report_window else {}),
+                        CONF_IGNORED_DOMAINS: user_input.get(CONF_IGNORED_DOMAINS) or [],
+                        **({CONF_SNOOZED_DOMAINS: snoozed} if snoozed else {}),
+                        **({CONF_PREVIEW_TARGET: target} if target else {}),
+                        **({CONF_SCAN_COMPARISON: True} if user_input.get(CONF_SCAN_COMPARISON) else {}),
+                        **({CONF_SIDEBAR_PANEL: True} if user_input.get(CONF_SIDEBAR_PANEL) else {}),
+                    }
+                )
 
-        current = self.config_entry.options.get(
+        values = self.config_entry.options if user_input is None else user_input
+        current = values.get(
             CONF_ALERT_WINDOW_DAYS, ALERT_WINDOW_DAYS
         )
+        current_report_window = values.get(CONF_REPORT_WINDOW_DAYS, REPORT_WINDOW_DAYS)
+        current_snoozes = (
+            sorted(active_snoozes)
+            if user_input is None
+            else (user_input.get(CONF_SNOOZE_DOMAINS) or [])
+        )
+        current_snooze_days = (
+            SNOOZE_DAYS_DEFAULT
+            if user_input is None
+            else user_input.get(CONF_SNOOZE_DAYS, SNOOZE_DAYS_DEFAULT)
+        )
+        domains = self._ignorable_domains()
         schema = vol.Schema(
             {
                 vol.Required(
@@ -101,12 +187,21 @@ class BreakageRadarOptionsFlow(OptionsFlow):
                     )
                 ),
                 vol.Optional(
+                    CONF_REPORT_WINDOW_DAYS, default=str(current_report_window)
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[str(days) for days in REPORT_WINDOW_CHOICES],
+                        mode=SelectSelectorMode.DROPDOWN,
+                        translation_key=CONF_REPORT_WINDOW_DAYS,
+                    )
+                ),
+                vol.Optional(
                     CONF_IGNORED_DOMAINS,
-                    default=self.config_entry.options.get(CONF_IGNORED_DOMAINS)
+                    default=values.get(CONF_IGNORED_DOMAINS)
                     or [],
                 ): SelectSelector(
                     SelectSelectorConfig(
-                        options=self._ignorable_domains(),
+                        options=domains,
                         multiple=True,
                         # A domain fixed upstream drops off the affected list.
                         # Without this its stored entry is not a valid option
@@ -116,6 +211,46 @@ class BreakageRadarOptionsFlow(OptionsFlow):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
+                vol.Optional(
+                    CONF_SNOOZE_DOMAINS,
+                    default=current_snoozes,
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=domains,
+                        multiple=True,
+                        custom_value=True,
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Optional(
+                    CONF_SNOOZE_DAYS, default=str(current_snooze_days)
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=[str(days) for days in SNOOZE_DAYS_CHOICES],
+                        mode=SelectSelectorMode.DROPDOWN,
+                        translation_key=CONF_SNOOZE_DAYS,
+                    )
+                ),
+                vol.Optional(
+                    CONF_PREVIEW_TARGET,
+                    # A cleared field may be omitted. A schema default would
+                    # silently restore the old target on submit.
+                    description={"suggested_value": values.get(CONF_PREVIEW_TARGET, "")},
+                ): SelectSelector(
+                    SelectSelectorConfig(
+                        options=self._preview_target_options(
+                            str(values.get(CONF_PREVIEW_TARGET, "") or "")
+                        ),
+                        custom_value=True,
+                        mode=SelectSelectorMode.DROPDOWN,
+                    )
+                ),
+                vol.Optional(
+                    CONF_SCAN_COMPARISON, default=values.get(CONF_SCAN_COMPARISON, False),
+                ): bool,
+                vol.Optional(
+                    CONF_SIDEBAR_PANEL, default=values.get(CONF_SIDEBAR_PANEL, False),
+                ): bool,
             }
         )
-        return self.async_show_form(step_id="init", data_schema=schema)
+        return self.async_show_form(step_id="init", data_schema=schema, errors=errors)

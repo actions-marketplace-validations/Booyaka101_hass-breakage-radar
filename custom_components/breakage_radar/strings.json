@@ -3,7 +3,7 @@
     "step": {
       "user": {
         "title": "Breakage Radar",
-        "description": "Home Assistant announces API removals about a year ahead. Custom integrations often don't get updated in time, and the warning only ever reaches your log file.\n\nBreakage Radar checks the custom integrations installed here against a public index of those removals, and against your own installed code, so you find out before an upgrade breaks something.\n\nThe index is downloaded from {index_url} every 12 hours. Nothing is uploaded and no account is needed."
+        "description": "Breakage Radar checks your installed custom integrations and cards for Home Assistant API removals.\n\n**After setup:** Go to **Settings → Devices & services → Breakage Radar → 1 service**. The service page shows **Upgrade preview**, your target release, and **Next step**. Press **Scan now** to recheck.\n\nThe index is downloaded from {index_url} every 12 hours. Nothing is uploaded and no account is needed."
       }
     },
     "abort": {
@@ -15,16 +15,31 @@
     "step": {
       "init": {
         "title": "Breakage Radar options",
-        "description": "An integration breaking inside the alert window gets its own notification. Everything further out is listed together in one summary, so a deadline a year away doesn't sit in your notifications for months.",
+        "description": "Set a preview target or change how early you get separate Repairs alerts. To see the result, open **1 service** on the Breakage Radar integration page.",
         "data": {
           "alert_window_days": "Alert me this far ahead",
-          "ignored_domains": "Integrations to leave out"
+          "report_window_days": "Only report deadlines within",
+          "ignored_domains": "Integrations and cards to leave out",
+          "snooze_domains": "Snooze integrations or cards temporarily",
+          "snooze_days": "Snooze duration for newly snoozed items",
+          "preview_target": "Home Assistant release to preview",
+          "scan_comparison": "Enable experimental scan comparison",
+          "sidebar_panel": "Show Breakage Radar in the sidebar"
         },
         "data_description": {
           "alert_window_days": "Home Assistant releases once a month, on the first Wednesday, so each 30 days is roughly one release of warning.",
-          "ignored_domains": "Nothing is reported for these: no notification, no finding, and they stay out of the counts. The list offers the integrations currently reported on this system. Empty unless you add something."
+          "report_window_days": "Hide deadlines further out than this from Repairs and Affected integrations. Already-broken findings and Upgrade preview targets are still shown.",
+          "ignored_domains": "These won't appear in the preview, counts, or Repairs.",
+          "snooze_domains": "Temporarily hide selected integrations or cards until their snooze expires. Remove an item here to un-snooze it early.",
+          "snooze_days": "How long to suppress newly added items in the snooze list. Existing active snoozes keep their current end date.",
+          "preview_target": "Leave blank to check the next stable release, or enter a year and month such as 2027.5. This doesn't change which Repairs alerts you receive.",
+          "scan_comparison": "Adds controls for comparing scans and makes Scan now reread installed files. Turning this off removes the controls but keeps your last saved baseline on this device.",
+          "sidebar_panel": "Adds an admin-only Breakage Radar panel to the Home Assistant sidebar with full findings, search filters, household impact, and one-click actions."
         }
       }
+    },
+    "error": {
+      "invalid_preview_target": "Enter a release like 2027.5, without a patch or beta suffix, or leave it blank."
     }
   },
   "selector": {
@@ -36,35 +51,356 @@
         "180": "6 months",
         "365": "1 year"
       }
+    },
+    "report_window_days": {
+      "options": {
+        "0": "All deadlines (no limit)",
+        "90": "3 months (90 days)",
+        "180": "6 months (180 days)",
+        "270": "9 months (270 days)",
+        "365": "1 year (365 days)"
+      }
+    },
+    "snooze_days": {
+      "options": {
+        "30": "1 month (30 days)",
+        "60": "2 months (60 days)",
+        "90": "3 months (90 days)",
+        "180": "6 months (180 days)"
+      }
+    },
+    "component_repair_action": {
+      "options": {
+        "snooze": "Snooze temporarily",
+        "ignore": "Permanently ignore",
+        "rescan": "Rescan installed files now"
+      }
     }
   },
   "entity": {
     "sensor": {
+      "scan_comparison": {
+        "name": "Scan comparison",
+        "state": {
+          "no_baseline": "Save a scan baseline to get started",
+          "scan_again": "Baseline saved. Run Scan now to compare",
+          "rechecking": "Waiting for the local recheck",
+          "compared": "Compared with the saved baseline",
+          "comparison_limited": "Compared with limited evidence",
+          "recheck_unavailable": "Could not compare. See Details",
+          "storage_unavailable": "Baseline storage unavailable. See Details"
+        },
+        "state_attributes": {
+          "target": {"name": "Baseline Home Assistant target"},
+          "baseline_scan": {"name": "Saved scan time"},
+          "current_scan": {"name": "Latest scan time"},
+          "reason": {"name": "Why the scans could not be compared"},
+          "new": {"name": "New in comparable local checks"},
+          "still_reported": {"name": "Still reported locally"},
+          "not_found": {"name": "Not found in comparable local checks"},
+          "unverified": {"name": "Could not reverify"},
+          "comparison_details": {"name": "Where to find the full comparison"},
+          "summary": {"name": "Findings summary"}
+        }
+      },
+      "target_release": {"name": "Home Assistant target"},
+      "what_needs_attention": {
+        "name": "Target blockers",
+        "state_attributes": {
+          "count_scope": {"name": "What this counts"},
+          "blocker_1": {"name": "Blocker 1"},
+          "evidence_1": {"name": "Link for blocker 1"},
+          "blocker_2": {"name": "Blocker 2"},
+          "evidence_2": {"name": "Link for blocker 2"},
+          "blocker_3": {"name": "Blocker 3"},
+          "evidence_3": {"name": "Link for blocker 3"},
+          "blocker_4": {"name": "Blocker 4"},
+          "evidence_4": {"name": "Link for blocker 4"},
+          "additional_blockers": {"name": "More blockers in diagnostics"},
+          "blocker_details": {"name": "Where to find the full list"}
+        }
+      },
+      "last_checked": {
+        "name": "Last checked",
+        "state_attributes": {
+          "last_full_local_scan": {"name": "Last full local scan"},
+          "coverage_state": {"name": "Coverage status"},
+          "reason": {"name": "Why full local scan hasn't updated"}
+        }
+      },
+      "next_step": {
+        "name": "Next step",
+        "state": {
+          "wait_for_scan": "Wait for the scan to finish",
+          "review_blockers": "Open Target blockers for details",
+          "recheck_after_updates": "Rescan after updating integrations or cards",
+          "choose_target": "Target unknown. Set a release in options",
+          "retry_download": "Download failed. Check connectivity and rescan",
+          "wait_for_index": "Index out of date. Try Scan now later",
+          "check_logs": "Local check failed. Check Home Assistant logs",
+          "update_radar": "Unsupported rule. Check for a Radar update",
+          "review_unchecked_files": "See what wasn't checked in Preview details",
+          "review_unknown_deadlines": "Removal date unknown. Check Repairs",
+          "review_unconfirmed": "Review unconfirmed matches in Upgrade preview",
+          "rescan": "No current local check. Press Scan now",
+          "inventory_changed": "Installed inventory changed. Press Scan now"
+        }
+      },
       "affected": {
-        "name": "Affected integrations"
+        "name": "Affected integrations",
+        "state_attributes": {
+          "count_scope": {"name": "What this counts"}
+        }
+      },
+      "upgrade_preview": {
+        "name": "Upgrade preview",
+        "state": {
+          "scanning": "Checking installed code",
+          "action_needed": "Blockers found",
+          "action_needed_incomplete": "Blockers found; coverage incomplete",
+          "incomplete": "Check incomplete",
+          "no_blockers_limited": "No blockers found in available checks",
+          "index_stale": "Index is out of date",
+          "index_unavailable": "Could not download index",
+          "no_known_blockers": "No known blockers"
+        },
+        "state_attributes": {
+          "target_release": {"name": "Home Assistant release"},
+          "unknown_deadlines": {"name": "Integrations and cards with unknown deadlines"},
+          "later_deadlines": {"name": "Integrations and cards with later deadlines"},
+          "unchecked_rules": {"name": "Rules this scanner does not support for this target"},
+          "coverage_summary": {"name": "Coverage"},
+          "coverage_state": {"name": "Coverage status"},
+          "full_local_scan_history": {"name": "Last full local scan"},
+          "unchecked_1": {"name": "Coverage gap 1"},
+          "unchecked_2": {"name": "Coverage gap 2"},
+          "unchecked_3": {"name": "Coverage gap 3"},
+          "unchecked_4": {"name": "Coverage gap 4"},
+          "additional_unchecked": {"name": "More coverage gaps in diagnostics"},
+          "coverage_details": {"name": "Where to find the full list"},
+          "plan_review": {"name": "Checklist: Blockers to review"},
+          "plan_test": {"name": "Checklist: Cards to test if used"},
+          "plan_recheck": {"name": "Checklist: Rescan after changes"}
+        }
+      }
+    },
+    "binary_sensor": {
+      "scan_in_progress": {"name": "Scan in progress"},
+      "upgrade_blockers": {"name": "Upgrade blockers"}
+    },
+    "button": {
+      "save_scan_baseline": {"name": "Save scan baseline"},
+      "scan_now": {
+        "name": "Scan now"
       }
     }
   },
   "issues": {
     "integrations_affected": {
       "title": "{count} custom {noun} will break in a future release",
-      "description": "{count} installed custom {noun} {verb} Home Assistant APIs that are scheduled for removal. Nothing is broken today. The first deadline is {earliest_due}.\n\n**What breaks, and when**\n\n{schedule}\n\nEach one has to be fixed by whoever maintains it, so the useful next step is to check those repositories for a newer release. Anything breaking within {window} days gets its own notification with a direct link, which you can change in this integration's options.\n\nThe exact file and line for every finding is on `sensor.breakage_radar_affected`, and the full report is under **Download diagnostics** on this integration's page.\n\n[Look up any integration on the public board]({board_url})"
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manage Breakage Radar warnings",
+            "description": "{count} installed custom {noun} {verb} Home Assistant APIs that are scheduled for removal. The first deadline in this summary is {earliest_due}.\n\n**What breaks, and when**\n\n{schedule}{resolution_summary}\n\nCheck the affected repositories for updates. To change when findings get their own notification (currently {window} days before the deadline), open this integration's options.\n\nFor scan results and source locations, use **Download diagnostics** on the integration's page.\n\n[Look up any integration on the public board]({board_url})",
+            "data": {
+              "ignore_domains": "Permanently ignore these",
+              "snooze_domains": "Snooze these temporarily",
+              "snooze_days": "Snooze duration",
+              "rescan": "Rescan now to clear fixed integrations"
+            },
+            "data_description": {
+              "ignore_domains": "Selected items are added to your ignore list and removed from future warnings.",
+              "snooze_domains": "Selected items are hidden until the snooze expires, then return automatically.",
+              "rescan": "Runs a fresh local check so anything you have already updated or removed clears from this warning."
+            }
+          }
+        },
+        "error": {
+          "no_action_selected": "Select at least one integration to ignore or snooze, or enable rescan."
+        }
+      }
+    },
+    "integrations_affected_incomplete": {
+      "title": "{count} custom {noun}: upgrade warnings to review",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manage Breakage Radar warnings",
+            "description": "{schedule}{resolution_summary}\n\nReview these findings before upgrading. Upgrade preview shows what Radar could and could not check.\n\n[Look up any integration on the public board]({board_url})",
+            "data": {
+              "ignore_domains": "Permanently ignore these",
+              "snooze_domains": "Snooze these temporarily",
+              "snooze_days": "Snooze duration",
+              "rescan": "Rescan now to clear fixed integrations"
+            },
+            "data_description": {
+              "ignore_domains": "Selected items are added to your ignore list and removed from future warnings.",
+              "snooze_domains": "Selected items are hidden until the snooze expires, then return automatically.",
+              "rescan": "Runs a fresh local check so anything you have already updated or removed clears from this warning."
+            }
+          }
+        },
+        "error": {
+          "no_action_selected": "Select at least one integration to ignore or snooze, or enable rescan."
+        }
+      }
     },
     "integration_imminent": {
-      "title": "{domain} breaks in about {days} {day_word}",
-      "description": "Home Assistant {release} removes an API that `{domain}` still uses, and that release is due {due}.\n\n{where}\n\nIf no fix arrives before then, you can stay on your current Home Assistant version or replace the integration. This notification clears itself once `{domain}` no longer uses the removed API."
+      "title": "{domain}: API removal in Home Assistant {release}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manage {domain} warning",
+            "description": "**Installed version:** {installed_version}\n\n**Home Assistant deadline:** {release} ({due})\n\nRadar flagged an API that this release removes.\n\n**What to do next**\n\n{where}\n\nIf no fix is available, stay on your current Home Assistant release or replace the integration.\n\n**Pre-filled GitHub issue draft (secrets scrubbed)**\n\n```markdown\n{issue_draft}\n```",
+            "data": {
+              "action": "Action",
+              "snooze_days": "Snooze duration",
+              "rescan": "Rescan now to recheck"
+            },
+            "data_description": {
+              "action": "Snooze this warning temporarily, permanently ignore it, or trigger a fresh local scan.",
+              "rescan": "Runs a fresh local check so an update clears this warning."
+            }
+          }
+        },
+        "error": {
+          "no_action_selected": "Choose an action or enable rescan."
+        }
+      }
     },
     "integration_broken": {
       "title": "{domain} uses an API that Home Assistant {release} removed",
-      "description": "This system runs Home Assistant {release} or later, and `{domain}` still uses an API that release removed, so it is most likely failing right now.\n\n{where}\n\nThis notification clears itself once `{domain}` no longer uses the removed API. The exact file and line are on `sensor.breakage_radar_affected`."
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manage {domain} warning",
+            "description": "**Installed version:** {installed_version}\n\n**API removed in Home Assistant:** {release}\n\nRadar flagged a removed API. Some features may not work.\n\n**What to do next**\n\n{where}\n\nFor the source file and line, see `sensor.breakage_radar_affected`.\n\n**Pre-filled GitHub issue draft (secrets scrubbed)**\n\n```markdown\n{issue_draft}\n```",
+            "data": {
+              "action": "Action",
+              "snooze_days": "Snooze duration",
+              "rescan": "Rescan now to recheck"
+            },
+            "data_description": {
+              "action": "Snooze this warning temporarily, permanently ignore it, or trigger a fresh local scan.",
+              "rescan": "Runs a fresh local check so an update clears this warning."
+            }
+          }
+        },
+        "error": {
+          "no_action_selected": "Choose an action or enable rescan."
+        }
+      }
     },
     "card_imminent": {
       "title": "{domain} card breaks in about {days} {day_word}",
-      "description": "Home Assistant {release} removes a WebSocket API field that the `{domain}` card still uses, and that release is due {due}.\n\n{where}\n\nIf no fix arrives before then, the card will stop showing device data. This notification clears itself once `{domain}` no longer uses the removed field."
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manage {domain} card warning",
+            "description": "Home Assistant {release} removes a WebSocket API field that the `{domain}` card still uses, and that release is due {due}.\n\n{where}\n\nIf no fix arrives before then, the card will stop showing device data. This notification clears itself once `{domain}` no longer uses the removed field.\n\n**Pre-filled GitHub issue draft (secrets scrubbed)**\n\n```markdown\n{issue_draft}\n```",
+            "data": {
+              "action": "Action",
+              "snooze_days": "Snooze duration",
+              "rescan": "Rescan now to recheck"
+            },
+            "data_description": {
+              "action": "Snooze this warning temporarily, permanently ignore it, or trigger a fresh local scan.",
+              "rescan": "Runs a fresh local check so an update clears this warning."
+            }
+          }
+        },
+        "error": {
+          "no_action_selected": "Choose an action or enable rescan."
+        }
+      }
     },
     "card_broken": {
       "title": "{domain} card uses an API that Home Assistant {release} removed",
-      "description": "This system runs Home Assistant {release} or later, and the `{domain}` card still uses a WebSocket API field that release removed, so it is most likely failing right now.\n\n{where}\n\nThis notification clears itself once `{domain}` no longer uses the removed field."
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Manage {domain} card warning",
+            "description": "This system runs Home Assistant {release} or later, and the `{domain}` card still uses a WebSocket API field that release removed, so it is most likely failing right now.\n\n{where}\n\nThis notification clears itself once `{domain}` no longer uses the removed field.\n\n**Pre-filled GitHub issue draft (secrets scrubbed)**\n\n```markdown\n{issue_draft}\n```",
+            "data": {
+              "action": "Action",
+              "snooze_days": "Snooze duration",
+              "rescan": "Rescan now to recheck"
+            },
+            "data_description": {
+              "action": "Snooze this warning temporarily, permanently ignore it, or trigger a fresh local scan.",
+              "rescan": "Runs a fresh local check so an update clears this warning."
+            }
+          }
+        },
+        "error": {
+          "no_action_selected": "Choose an action or enable rescan."
+        }
+      }
+    }
+  },
+  "services": {
+    "snooze": {
+      "name": "Snooze warnings",
+      "description": "Temporarily hide Breakage Radar warnings for one or more integrations or cards.",
+      "fields": {
+        "domains": {
+          "name": "Integrations or cards",
+          "description": "One or more integration domains or card folder names to snooze."
+        },
+        "days": {
+          "name": "Duration",
+          "description": "Number of days to snooze the selected items (1 to 365)."
+        }
+      }
+    },
+    "unsnooze": {
+      "name": "Unsnooze warnings",
+      "description": "Clear active snoozes for one or more integrations or cards immediately.",
+      "fields": {
+        "domains": {
+          "name": "Integrations or cards",
+          "description": "One or more integration domains or card folder names to unsnooze."
+        }
+      }
+    },
+    "ignore": {
+      "name": "Ignore warnings",
+      "description": "Permanently hide Breakage Radar warnings for one or more integrations or cards.",
+      "fields": {
+        "domains": {
+          "name": "Integrations or cards",
+          "description": "One or more integration domains or card folder names to ignore."
+        }
+      }
+    },
+    "unignore": {
+      "name": "Unignore warnings",
+      "description": "Stop ignoring one or more integrations or cards in Breakage Radar.",
+      "fields": {
+        "domains": {
+          "name": "Integrations or cards",
+          "description": "One or more integration domains or card folder names to stop ignoring."
+        }
+      }
+    },
+    "check_domain": {
+      "name": "Check domain status",
+      "description": "Return structured Breakage Radar status, findings, and coverage for one integration domain or card.",
+      "fields": {
+        "domain": {
+          "name": "Integration or card",
+          "description": "Integration domain or card name to inspect."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "not_configured": {
+      "message": "Breakage Radar is not configured yet. Add the integration first."
+    },
+    "empty_domains": {
+      "message": "Provide at least one integration domain or card name."
     }
   }
 }

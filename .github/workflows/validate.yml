@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install --disable-pip-version-check --quiet pytest pyyaml
+      - run: python -m pip install --disable-pip-version-check --quiet pytest pyyaml jinja2
       - run: python -m pytest
 
   action:
@@ -63,6 +63,28 @@ jobs:
           echo "::error::fail-on: any did not fail the job"
           exit 1
 
+      - name: A finding beyond the target warns without failing
+        uses: ./
+        with:
+          path: tests/fixtures/true_positive
+          fail-on: target
+          target-version: "2027.4"
+
+      - name: A finding due on the target release fails
+        id: target
+        continue-on-error: true
+        uses: ./
+        with:
+          path: tests/fixtures/true_positive
+          fail-on: target
+          target-version: "2027.5"
+
+      - name: The target release gate must have failed
+        if: steps.target.outcome != 'failure'
+        run: |
+          echo "::error::fail-on: target did not fail on a finding due in the target release"
+          exit 1
+
       - name: A repository with nothing scannable is not reported as clean
         id: unscannable
         continue-on-error: true
@@ -74,6 +96,31 @@ jobs:
         if: steps.unscannable.outcome != 'failure'
         run: |
           echo "::error::a repository of one minified bundle reported as clean"
+          exit 1
+
+      - name: Create a partially scannable card checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/radar-partial"
+          printf 'const value = 1;\n' > "$RUNNER_TEMP/radar-partial/good.js"
+          printf '\377' > "$RUNNER_TEMP/radar-partial/bad.js"
+
+      - name: A partial scan passes by default
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/radar-partial
+
+      - name: require-complete rejects the same partial scan
+        id: completeness
+        continue-on-error: true
+        uses: ./
+        with:
+          path: ${{ runner.temp }}/radar-partial
+          require-complete: "true"
+
+      - name: The completeness check must have failed
+        if: steps.completeness.outcome != 'failure'
+        run: |
+          echo "::error::require-complete did not reject the partial scan"
           exit 1
 
   hassfest:

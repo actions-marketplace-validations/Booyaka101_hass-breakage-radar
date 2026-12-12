@@ -9,6 +9,7 @@ sensor class* is exercised rather than a copy of its logic. When Home Assistant
 
 from __future__ import annotations
 
+import functools
 import json
 import sys
 import types
@@ -45,6 +46,22 @@ def _install_homeassistant_stubs() -> None:
 
     core.HomeAssistant = HomeAssistant
     core.callback = callback
+    core.ServiceCall = type("ServiceCall", (), {})
+    core.SupportsResponse = types.SimpleNamespace(NONE="none", OPTIONAL="optional", ONLY="only")
+
+    exceptions = module("homeassistant.exceptions")
+
+    class HomeAssistantError(Exception):  # noqa: D101
+        pass
+
+    class ServiceValidationError(HomeAssistantError):  # noqa: D101
+        def __init__(self, *args, translation_domain=None, translation_key=None, **kwargs):
+            super().__init__(translation_key or (args[0] if args else ""))
+            self.translation_domain = translation_domain
+            self.translation_key = translation_key
+
+    exceptions.HomeAssistantError = HomeAssistantError
+    exceptions.ServiceValidationError = ServiceValidationError
 
     config_entries = module("homeassistant.config_entries")
 
@@ -58,8 +75,9 @@ def _install_homeassistant_stubs() -> None:
     class _FlowBase:
         """Enough of HA's flow API to drive a flow in a test."""
 
-        async def async_set_unique_id(self, unique_id):
+        async def async_set_unique_id(self, unique_id, *, raise_on_progress=True):
             self._unique_id = unique_id
+            self._raise_on_progress = raise_on_progress
 
         def _abort_if_unique_id_configured(self):
             return None
@@ -127,6 +145,7 @@ def _install_homeassistant_stubs() -> None:
             def __init__(self, schema, default=None, description=None):
                 self.schema = schema
                 self.default = default
+                self.description = description
 
             def __hash__(self):
                 return hash(self.schema)
@@ -141,11 +160,17 @@ def _install_homeassistant_stubs() -> None:
         vol.Schema = Schema
         vol.Required = Marker
         vol.Optional = Marker
+        vol.Invalid = type("Invalid", (Exception,), {})
+        vol.Coerce = lambda typ: typ
+        vol.Range = lambda **kwargs: (lambda value: value)
+        vol.All = lambda *validators: (lambda value: value)
 
     const = module("homeassistant.const")
 
     class Platform:  # noqa: D101
         SENSOR = "sensor"
+        BINARY_SENSOR = "binary_sensor"
+        BUTTON = "button"
 
     const.Platform = Platform
     const.CONF_HOST = "host"
@@ -161,8 +186,28 @@ def _install_homeassistant_stubs() -> None:
     class SensorStateClass:  # noqa: D101
         MEASUREMENT = "measurement"
 
+    class SensorDeviceClass:  # noqa: D101
+        ENUM = "enum"
+        TIMESTAMP = "timestamp"
+
     sensor_mod.SensorEntity = SensorEntity
     sensor_mod.SensorStateClass = SensorStateClass
+    sensor_mod.SensorDeviceClass = SensorDeviceClass
+
+    button_mod = module("homeassistant.components.button")
+    button_mod.ButtonEntity = type("ButtonEntity", (), {})
+
+    binary_sensor_mod = module("homeassistant.components.binary_sensor")
+    binary_sensor_mod.BinarySensorEntity = type("BinarySensorEntity", (), {})
+    binary_sensor_mod.BinarySensorDeviceClass = types.SimpleNamespace(RUNNING="running")
+
+    repairs_mod = module("homeassistant.components.repairs")
+
+    class RepairsFlow(_FlowBase):  # noqa: D101
+        hass = HomeAssistant()
+        issue_id = ""
+
+    repairs_mod.RepairsFlow = RepairsFlow
 
     device_tracker_mod = module("homeassistant.components.device_tracker")
 
@@ -179,13 +224,95 @@ def _install_homeassistant_stubs() -> None:
     device_tracker_mod.TrackerEntity = TrackerEntity
     device_tracker_mod.DeviceScanner = DeviceScanner
 
+    http_mod = module("homeassistant.components.http")
+
+    class StaticPathConfig:  # noqa: D101
+        def __init__(self, url_path, path, cache_headers=True):
+            self.url_path = url_path
+            self.path = path
+            self.cache_headers = cache_headers
+
+    http_mod.StaticPathConfig = StaticPathConfig
+
+    panel_custom_mod = module("homeassistant.components.panel_custom")
+
+    async def async_register_panel(hass, **kwargs):  # noqa: D103
+        return None
+
+    panel_custom_mod.async_register_panel = async_register_panel
+
+    frontend_mod = module("homeassistant.components.frontend")
+
+    def async_remove_panel(hass, frontend_url_path):  # noqa: D103
+        return None
+
+    frontend_mod.async_remove_panel = async_remove_panel
+
+    websocket_api_mod = module("homeassistant.components.websocket_api")
+    websocket_api_mod.ActiveConnection = type("ActiveConnection", (), {})
+
+    def websocket_command(schema):  # noqa: D103
+        def decorator(func):
+            cmd_type = None
+            if isinstance(schema, dict):
+                for key, val in schema.items():
+                    if getattr(key, "schema", key) == "type":
+                        cmd_type = val
+                        break
+            func._ws_schema = schema
+            func._ws_command = cmd_type
+            return func
+
+        return decorator
+
+    def require_admin(func):  # noqa: D103
+        @functools.wraps(func)
+        def wrapper(hass, connection, msg):
+            user = getattr(connection, "user", None)
+            if user is None or not getattr(user, "is_admin", False):
+                connection.send_error(msg["id"], "unauthorized", "Unauthorized")
+                return None
+            return func(hass, connection, msg)
+
+        wrapper._ws_require_admin = True
+        if hasattr(func, "_ws_schema"):
+            wrapper._ws_schema = func._ws_schema
+        if hasattr(func, "_ws_command"):
+            wrapper._ws_command = func._ws_command
+        return wrapper
+
+    def async_response(func):  # noqa: D103
+        return func
+
+    def async_register_command(hass, command):  # noqa: D103
+        data = getattr(hass, "data", None)
+        if isinstance(data, dict):
+            cmd_type = getattr(command, "_ws_command", None)
+            if cmd_type:
+                data.setdefault("websocket_api_commands", {})[cmd_type] = command
+
+    websocket_api_mod.websocket_command = websocket_command
+    websocket_api_mod.require_admin = require_admin
+    websocket_api_mod.async_response = async_response
+    websocket_api_mod.async_register_command = async_register_command
+
     helpers = module("homeassistant.helpers")
     helpers.__path__ = []
+    entity_registry = module("homeassistant.helpers.entity_registry")
+    entity_registry.async_get = lambda hass: None
+    entity_registry.RegistryEntryDisabler = types.SimpleNamespace(
+        INTEGRATION="integration", USER="user", DEVICE="device",
+    )
+    module("homeassistant.helpers.storage").Store = object
+    module("homeassistant.helpers.typing").ConfigType = dict
 
+    entity = module("homeassistant.helpers.entity")
+    entity.EntityCategory = types.SimpleNamespace(DIAGNOSTIC="diagnostic")
     entity_platform = module("homeassistant.helpers.entity_platform")
     entity_platform.AddEntitiesCallback = object
 
     device_registry = module("homeassistant.helpers.device_registry")
+    device_registry.async_get = lambda hass: None
 
     class DeviceEntryType:  # noqa: D101
         SERVICE = "service"
@@ -214,6 +341,12 @@ def _install_homeassistant_stubs() -> None:
         def async_set_updated_data(self, data):
             self.data = data
             self.last_update_success = True
+
+        def async_update_listeners(self):
+            pass
+
+        async def async_request_refresh(self):
+            pass
 
     class CoordinatorEntity:  # noqa: D101
         def __class_getitem__(cls, item):
@@ -251,7 +384,13 @@ def _install_homeassistant_stubs() -> None:
     issue_registry.async_delete_issue = async_delete_issue
 
     def async_get(hass):  # noqa: D103 - mirrors ir.async_get(hass).issues
-        return types.SimpleNamespace(issues=issue_registry.created)
+        def get_issue(domain, issue_id):
+            values = issue_registry.created.get((domain, issue_id))
+            if values is None:
+                return None
+            return types.SimpleNamespace(**({"data": None} | values))
+
+        return types.SimpleNamespace(issues=issue_registry.created, async_get_issue=get_issue)
 
     issue_registry.async_get = async_get
 
@@ -388,8 +527,33 @@ def scan_components(components, index, **kwargs):
     return scan_installed(
         str(components),
         index["rules"],
-        current_version=index["core_version"],
+        current_version=kwargs.pop("current_version", index["core_version"]),
         **kwargs,
+    )
+
+
+def report_with_confirmed_fixtures(index, installed, local_scan=None, *, cards=(), **kwargs):
+    """Test presentation using synthetic findings already verified on disk."""
+    from custom_components.breakage_radar.report import build_report
+
+    local = {}
+    local_cards = {}
+    for entry in index.get("integrations", []):
+        if not isinstance(entry, dict):
+            continue
+        findings = entry.get("findings")
+        result = {"status": "affected", "findings": findings}
+        if findings and entry.get("category") == "plugin":
+            name = entry["full_name"].rsplit("/", 1)[-1]
+            if name in cards:
+                local_cards[name] = result
+        elif findings:
+            for name in [entry.get("domain"), *entry.get("domains", [])]:
+                if name in installed:
+                    local[name] = result
+    return build_report(
+        index, installed, local_scan if local_scan is not None else {"domains": local}, cards=cards,
+        local_card_scan={"cards": local_cards}, **kwargs,
     )
 
 

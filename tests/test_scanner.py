@@ -101,6 +101,87 @@ def test_setup_scanner_in_the_wrong_file_is_not_a_platform(rules):
     assert [f.rule_id for f in hits] == ["legacy-device-tracker-platform"]
 
 
+@pytest.mark.parametrize(
+    ("domain", "original", "replacement", "expected"),
+    [
+        ("icloud3", "", "", []),
+        ("other", "", "", ["async_setup_scanner"]),
+        (
+            "icloud3",
+            "    return True",
+            "    await see()\n    return True",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "    Gb.async_add_entities_device_tracker = async_add_entities",
+            "    pass",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "def async_setup_entry(hass, entry, async_add_entities):",
+            "def async_setup_entry(hass):",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "def async_setup_entry(hass, entry, async_add_entities):",
+            "def async_setup_entry(hass, entry, async_add_entities, *, legacy):",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "async def async_setup_entry",
+            "@wrapper\nasync def async_setup_entry",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "    pass",
+            "    pass\n\ndef async_setup_entry(hass, entry, async_add_entities):\n    pass",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "    Gb.async_add_entities_device_tracker",
+            "    return False\n    Gb.async_add_entities_device_tracker",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "from homeassistant.components.device_tracker import TrackerEntity",
+            "def load_base():\n    from homeassistant.components.device_tracker import TrackerEntity",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "iCloud3_DeviceTracker(TrackerEntity)",
+            "iCloud3_DeviceTracker(other.TrackerEntity)",
+            ["async_setup_scanner"],
+        ),
+        (
+            "icloud3",
+            "    pass",
+            "    pass\n\ndef get_scanner(hass, config):\n    return LegacyScanner()",
+            ["get_scanner"],
+        ),
+    ],
+    ids=[
+        "notice", "other-domain", "legacy-work", "missing-modern-setup", "wrong-entry-signature",
+        "extra-required-argument", "decorated-entry", "redefined-entry", "unreachable-callback",
+        "nested-import", "lookalike-base", "second-hook",
+    ],
+)
+def test_icloud3_notice_exception_is_limited_to_the_audited_hook(
+    rules, fixtures_dir, domain, original, replacement, expected
+):
+    path = fixtures_dir / "icloud3_yaml_notice/custom_components/icloud3/device_tracker.py"
+    source = path.read_text(encoding="utf-8").replace(original, replacement)
+    hits = match_source(f"custom_components/{domain}/device_tracker.py", source, rules)
+    assert [hit.symbol for hit in hits if hit.rule_id == "legacy-device-tracker-platform"] == expected
+
+
 def test_device_scanner_subclass_is_flagged(rules):
     source = (
         "from homeassistant.components.device_tracker import DeviceScanner\n"
@@ -629,3 +710,227 @@ def test_a_matcher_is_not_run_on_a_file_that_cannot_contain_its_identifier(monke
     ]
     engine.match_source("x.py", "import os\nclass DeviceScanner:\n    pass\n", rules)
     assert ran == ["classbase"]
+
+
+def test_classbase_modules_pin_matches_only_imported_module():
+    rule = Rule(
+        id="core-classbase-infraredentity",
+        kind="classbase",
+        symbol="InfraredEntity",
+        message="uses InfraredEntity",
+        breaks_in="2027.6",
+        source="homeassistant/components/infrared/entity.py:225",
+        match={
+            "type": "classbase",
+            "bases": ["InfraredEntity"],
+            "modules": [
+                "homeassistant.components.infrared.entity",
+                "homeassistant.components.infrared",
+            ],
+        },
+    )
+    direct = (
+        "from homeassistant.components.infrared.entity import InfraredEntity\n"
+        "class MyIR(InfraredEntity):\n    pass\n"
+    )
+    aliased = (
+        "from homeassistant.components.infrared import InfraredEntity as BaseIR\n"
+        "class MyIR(BaseIR):\n    pass\n"
+    )
+    qualified = (
+        "from homeassistant.components.infrared import entity\n"
+        "class MyIR(entity.InfraredEntity):\n    pass\n"
+    )
+    local_class = (
+        "class InfraredEntity:\n    pass\n"
+        "class MyIR(InfraredEntity):\n    pass\n"
+    )
+    relative_import = (
+        "from .infrared import InfraredEntity\n"
+        "class MyIR(InfraredEntity):\n    pass\n"
+    )
+    other_pkg = (
+        "from my_lib.ir import InfraredEntity\n"
+        "class MyIR(InfraredEntity):\n    pass\n"
+    )
+    assert [f.line for f in match_source("custom_components/x/ir.py", direct, [rule])] == [2]
+    assert [f.line for f in match_source("custom_components/x/ir.py", aliased, [rule])] == [2]
+    assert [f.line for f in match_source("custom_components/x/ir.py", qualified, [rule])] == [2]
+    assert match_source("custom_components/x/ir.py", local_class, [rule]) == []
+    assert match_source("custom_components/x/ir.py", relative_import, [rule]) == []
+    assert match_source("custom_components/x/ir.py", other_pkg, [rule]) == []
+
+
+def test_scoped_methods_match_non_property_methods_only():
+    rule = Rule(
+        id="entity-async-legacy-method",
+        kind="attr",
+        symbol="SensorEntity.async_legacy_method",
+        message="deprecated method",
+        breaks_in="2027.9",
+        source="t",
+        match={
+            "type": "attr",
+            "methods": ["async_legacy_method", "sync_legacy"],
+            "in_class_base": ["SensorEntity"],
+        },
+    )
+    source = (
+        "from homeassistant.components.sensor import SensorEntity\n\n"
+        "class MySensor(SensorEntity):\n"
+        "    async def async_legacy_method(self):\n"
+        "        def sync_legacy():\n"
+        "            return 1\n"
+        "        return sync_legacy()\n\n"
+        "class PropSensor(SensorEntity):\n"
+        "    @property\n"
+        "    def sync_legacy(self):\n"
+        "        return 1\n\n"
+        "class Unrelated:\n"
+        "    def sync_legacy(self):\n"
+        "        return 1\n"
+    )
+    hits = match_source("custom_components/x/sensor.py", source, [rule])
+    assert [(f.line, f.symbol) for f in hits] == [(4, "async_legacy_method")]
+
+
+def test_call_hass_argument_matches_partial_and_executor_job():
+    source = (
+        "from functools import partial\n"
+        "from homeassistant.helpers.service import async_extract_entity_ids\n\n"
+        "async def run(hass, call):\n"
+        "    a = partial(async_extract_entity_ids, hass, call)\n"
+        "    b = partial(async_extract_entity_ids, call)\n"
+        "    c = await hass.async_add_executor_job(async_extract_entity_ids, hass, call)\n"
+        "    d = await hass.async_add_executor_job(async_extract_entity_ids, call)\n"
+        "    return a, b, c, d\n"
+    )
+    hits = match_source("custom_components/x/__init__.py", source, SERVICE_HASS_RULES)
+    assert [(f.line, f.symbol) for f in hits] == [
+        (5, "async_extract_entity_ids(hass, ...)"),
+        (7, "async_extract_entity_ids(hass, ...)"),
+    ]
+
+
+def test_plugin_tarball_src_plus_bundle_sourcemap_and_minified_safe(tmp_path, monkeypatch):
+    """Issue #111: tarballs with full src/ + committed bundle, .js.map, or minified_safe."""
+    from tools import scan as scan_module
+    from tools.scan import scan_repo
+
+    js_rule = Rule(
+        id="device-registry-config-entries-field",
+        kind="js",
+        symbol="config_entries",
+        message="deprecated",
+        breaks_in="2027.8",
+        source="t",
+        match={"type": "js", "token": "config_entries"},
+    )
+    mwc_rule = Rule(
+        id="js-mwc-button",
+        kind="js",
+        symbol="mwc-button",
+        message="mwc-button removed",
+        breaks_in="2027.6",
+        source="t",
+        match={"type": "js", "pattern": "custom_element", "token": "mwc-button", "minified_safe": True},
+    )
+
+    # 1) lovelace-auto-entities shape: src/*.ts + webpack.config.js + root minified bundle
+    for sub in ("auto", "cfg", "mapped", "hit"):
+        (tmp_path / sub).mkdir()
+    auto_entities_tar = _make_tarball(
+        tmp_path / "auto",
+        {
+            "src/main.ts": "export const card = 1;\n",
+            "src/editor.tsx": "export const Editor = () => <div />;\n",
+            "webpack.config.js": "module.exports = {};\n",
+            "auto-entities.js": "var e=1;" + ("a=2;" * 1500) + "\n",
+        },
+    )
+    monkeypatch.setattr(scan_module, "http_get", lambda url, **kw: auto_entities_tar)
+    rec, _ = scan_repo(
+        {"full_name": "thomasloven/lovelace-auto-entities", "category": "plugin", "last_version": "v1.16.1"},
+        [js_rule],
+    )
+    assert rec["files_scanned"] == 3
+    assert rec["skipped_minified"] == 1
+    assert rec.get("source_verified") is True
+    assert rec["findings"] == []
+
+    # 2) Config-only JS + minified dist bundle must NOT be source_verified.
+    config_only_tar = _make_tarball(
+        tmp_path / "cfg",
+        {
+            "rollup.config.js": "export default {};\n",
+            "dist/card.js": "var e=1;" + ("a=2;" * 1500) + "\n",
+        },
+    )
+    monkeypatch.setattr(scan_module, "http_get", lambda url, **kw: config_only_tar)
+    rec_cfg, _ = scan_repo(
+        {"full_name": "owner/config-only-card", "category": "plugin", "last_version": "1.0.0"},
+        [js_rule],
+    )
+    assert rec_cfg["files_scanned"] == 1
+    assert rec_cfg["skipped_minified"] == 1
+    assert not rec_cfg.get("source_verified")
+
+    # 3) Minified bundle with companion .js.map extracts and scans TS source.
+    mapped_tar = _make_tarball(
+        tmp_path / "mapped",
+        {
+            "dist/card.js": "var e=1;" + ("a=2;" * 1500) + "\n",
+            "dist/card.js.map": json.dumps(
+                {
+                    "version": 3,
+                    "sources": ["webpack:///./src/card.ts", "src/styles.css"],
+                    "sourcesContent": [
+                        'const devs = await hass.callWS({type: "config/device_registry/list"});\nconst e = devs.config_entries;\n',
+                        "body{" + ("color:red;" * 600) + "}",
+                    ],
+                }
+            ),
+        },
+    )
+    monkeypatch.setattr(scan_module, "http_get", lambda url, **kw: mapped_tar)
+    rec_map, _ = scan_repo(
+        {"full_name": "owner/mapped-card", "category": "plugin", "last_version": "1.0.0"},
+        [js_rule],
+    )
+    assert rec_map["skipped_minified"] == 0
+    assert rec_map["files_scanned"] == 1
+    assert [f["rule_id"] for f in rec_map["findings"]] == ["device-registry-config-entries-field"]
+
+    # 4) Bundle-only minified repo still runs minified_safe rules without marking clean.
+    bundle_hit_tar = _make_tarball(
+        tmp_path / "hit",
+        {"dist/card.min.js": 'const x=html`<mwc-button>Go</mwc-button>`;'},
+    )
+    monkeypatch.setattr(scan_module, "http_get", lambda url, **kw: bundle_hit_tar)
+    rec_hit, _ = scan_repo(
+        {"full_name": "owner/bundle-hit", "category": "plugin", "last_version": "1.0.0"},
+        [js_rule, mwc_rule],
+    )
+    assert rec_hit["files_scanned"] == 0
+    assert rec_hit["skipped_minified"] == 1
+    assert [f["rule_id"] for f in rec_hit["findings"]] == ["js-mwc-button"]
+
+
+def test_scanner_handles_unminified_js_and_js_gz_with_data_uri(tmp_path):
+    """Issue #110 regression in test_scanner: .js + .js.gz with base64 data URI."""
+    import gzip
+
+    from custom_components.breakage_radar.scanner import scan_cards
+
+    community = tmp_path / "www" / "community"
+    card = community / "hass-shutter-card"
+    card.mkdir(parents=True)
+    js_text = f'const icon = "data:@file/png;base64,{"C" * 8200}";\nexport const x = 1;\n'
+    (card / "hass-shutter-card.js").write_text(js_text, encoding="utf-8")
+    (card / "hass-shutter-card.js.gz").write_bytes(gzip.compress(js_text.encode("utf-8")))
+
+    rules = [{"id": "js-test", "breaks_in": "2027.8", "match": {"type": "js", "token": "config_entries"}}]
+    result = scan_cards(str(community), rules, current_version="2026.9")["cards"]["hass-shutter-card"]
+    assert result["status"] == "clean"
+    assert result["files_scanned"] == 2
+    assert result["skipped_minified"] == 0

@@ -34,12 +34,12 @@ from __future__ import annotations
 import argparse
 import ast
 import hashlib
-import logging
 import re
 import sys
 import tarfile
-from pathlib import Path
-from typing import Any, Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
+from pathlib import Path, PurePosixPath
+from typing import Any
 
 if __package__ in (None, ""):  # allow `python tools/extract_rules.py`
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -59,11 +59,15 @@ from tools.rules_engine import (  # noqa: E402
     VERSION_RE,
     Rule,
     base_names,
+    build_import_map,
     decorated_as_property,
     is_future,
     is_pending,
     normalise_version,
+    normalize_package_name,
+    parse_pep440_version,
     parse_version,
+    resolve_imported_name,
 )
 
 CORE_TARBALL = "https://codeload.github.com/home-assistant/core/tar.gz/refs/heads/{ref}"
@@ -103,6 +107,11 @@ DEPRECATED_CONSTANT_CALLS = frozenset(
 )
 
 _DEPRECATED_PREFIX = "_DEPRECATED_"
+_DEPRECATION_HELPER = "homeassistant.helpers.deprecation"
+_ENTITY_MEMBER_CALLS = {
+    f"{_DEPRECATION_HELPER}.DeprecatedEntityProperty",
+    f"{_DEPRECATION_HELPER}.DeprecatedEntityAttr",
+}
 
 #: Minimum length for a *bare* auto-derived symbol to be trusted as a matcher.
 #: Short names like ``async_listen`` collide with everybody's own helpers.
@@ -210,7 +219,19 @@ def _plausible_kwarg(
     return False
 
 
-def _message_for(callee: str, symbol: str, release: str) -> str:
+_DECORATOR_CALLS = frozenset(
+    {
+        "deprecated_function",
+        "deprecated_class",
+        "deprecated_substitute",
+        "deprecated_hass_argument",
+    }
+)
+
+
+def _message_for(
+    callee: str, symbol: str, release: str, replacement: str = ""
+) -> str:
     """A readable message for helpers that carry no prose of their own."""
     if callee == "deprecated_hass_argument":
         return (
@@ -219,8 +240,13 @@ def _message_for(callee: str, symbol: str, release: str) -> str:
             f"argument from the call."
         )
     if callee == "deprecated_class":
-        return f"uses `{symbol}`, which is deprecated and removed in Home Assistant {release}."
-    return f"uses `{symbol}`, deprecated and removed in Home Assistant {release}."
+        base = (
+            f"uses `{symbol}`, which is deprecated and removed in Home Assistant "
+            f"{release}."
+        )
+        return f"{base} Use `{replacement}` instead." if replacement else base
+    base = f"uses `{symbol}`, deprecated and removed in Home Assistant {release}."
+    return f"{base} Use `{replacement}` instead." if replacement else base
 
 
 def _logs_it_as(lead: str, what: str) -> str:
@@ -374,10 +400,16 @@ def _literal(node: ast.expr | None) -> str | None:
 
 
 def _what_text(node: ast.Call) -> str:
-    """Best-effort text of the first positional argument, f-strings included."""
+    """Best-effort text of the first positional argument, f-strings included.
+
+    Rejects bare ``ast.Name`` variables (e.g. ``report_usage(what, ...)`` inside
+    internal core wrapper helpers) so they never turn into bogus prose rules.
+    """
     if not node.args:
         return ""
     first = node.args[0]
+    if isinstance(first, ast.Name):
+        return ""
     literal = _literal(first)
     if literal is not None:
         return literal
@@ -394,6 +426,18 @@ def _what_text(node: ast.Call) -> str:
         return ast.unparse(first)
     except Exception:  # pragma: no cover - unparse is total in 3.12
         return ""
+
+
+def _decorator_replacement(callee: str, node: ast.Call) -> str:
+    """Replacement symbol or path passed as arg 0 to a deprecation decorator."""
+    if callee not in ("deprecated_function", "deprecated_class", "deprecated_substitute"):
+        return ""
+    if node.args:
+        return _literal(node.args[0]) or ""
+    for keyword in node.keywords:
+        if keyword.arg in ("replacement", "substitute_name"):
+            return _literal(keyword.value) or ""
+    return ""
 
 
 def _written_name(expr: ast.expr | None) -> str:
@@ -580,7 +624,11 @@ def derive_matcher(
         }
 
     module = module_of(path) if path else ""
-    if callee in ("deprecated_hass_argument", "deprecated_function"):
+    if callee in (
+        "deprecated_hass_argument",
+        "deprecated_function",
+        "deprecated_substitute",
+    ):
         # The *decorated* function is the deprecated one; the argument is the
         # replacement. `enclosing` is e.g. "FlowHandler.show_advanced_options",
         # and a method is pinned to its class so that
@@ -598,10 +646,13 @@ def derive_matcher(
 
     if callee == "deprecated_class":
         symbol = _tail(enclosing)
-        if symbol and _trusted(symbol, discarded):
+        if symbol and _trusted(symbol, discarded, pinned=bool(module)):
             # A deprecated class shows up in third-party code either as a base
             # class or as a constructor call.
-            return {"type": "classbase", "bases": [symbol]}
+            matcher = {"type": "classbase", "bases": [symbol]}
+            if module:
+                matcher["modules"] = [module]
+            return matcher
         return None
 
     if callee not in ("report_usage", "report"):
@@ -672,6 +723,8 @@ def _kind_for(callee: str, matcher: dict[str, Any] | None) -> str:
         "call_hass_argument": "call",
         "attr": "attr",
         "attr_access": "attr",
+        "import": "import",
+        "import_from": "import",
         "moduledef": "moduledef",
     }.get(matcher["type"], "call")
 
@@ -679,7 +732,7 @@ def _kind_for(callee: str, matcher: dict[str, Any] | None) -> str:
 def _symbol_for(callee: str, what: str, enclosing: str, matcher) -> str:
     if matcher and matcher.get("in_class_base"):
         return f"{matcher['in_class_base'][0]}.{matcher['names'][0]}"
-    if callee in ("deprecated_function", "deprecated_class", "deprecated_hass_argument"):
+    if callee in _DECORATOR_CALLS:
         return enclosing or what
     if matcher:
         names = matcher.get("names") or matcher.get("bases") or []
@@ -698,6 +751,60 @@ def _symbol_for(callee: str, what: str, enclosing: str, matcher) -> str:
                 return f"{base}(hass, ...)"
             return base
     return (what[:80] + "...") if len(what) > 80 else what
+
+
+_CONSTRAINT_PIN_RE = re.compile(
+    r"^([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)\s*==\s*([^\s,;<>=!~]+)$"
+)
+
+
+def extract_package_constraints(
+    path: str, source: bytes, *, core_version: str = ""
+) -> list[dict[str, Any]]:
+    """Parse ``homeassistant/package_constraints.txt`` into one raw rule record."""
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    if parts[-2:] != ("homeassistant", "package_constraints.txt"):
+        return []
+    text = source.decode("utf-8", "replace")
+    joined_lines: list[str] = []
+    pending = ""
+    for raw_line in text.splitlines():
+        stripped = raw_line.rstrip()
+        if stripped.endswith("\\"):
+            pending += stripped[:-1] + " "
+            continue
+        joined_lines.append(pending + raw_line)
+        pending = ""
+    if pending:
+        joined_lines.append(pending)
+
+    constraints: dict[str, str] = {}
+    for raw_line in joined_lines:
+        line = re.split(r"(?:^|\s)#", raw_line, maxsplit=1)[0].strip()
+        if not line or line.startswith("-") or ";" in line or "@" in line or "://" in line:
+            continue
+        match = _CONSTRAINT_PIN_RE.match(line)
+        if not match:
+            continue
+        pkg, ver = match.group(1), match.group(2).strip()
+        if parse_pep440_version(ver) is None:
+            continue
+        constraints[normalize_package_name(pkg)] = ver
+
+    if not constraints:
+        return []
+    return [
+        {
+            "callee": "package_constraints",
+            "version": core_version,
+            "constraints": dict(sorted(constraints.items())),
+            "symbol": "package_constraints.txt",
+            "what": "",
+            "enclosing": "",
+            "path": "homeassistant/package_constraints.txt",
+            "line": 1,
+        }
+    ]
 
 
 def iter_core_python(tarball: Path) -> Iterator[tuple[str, bytes]]:
@@ -833,10 +940,15 @@ def extract_from_source(
             None,
         )
 
+        what = _what_text(node) if callee in ("report_usage", "report") else ""
+        scope = marker_scope(chain)
+        if callee in ("report_usage", "report") and not what and scope is None:
+            continue
         record = {
             "callee": callee,
             "version": version,
-            "what": _what_text(node),
+            "what": what,
+            "replacement": _decorator_replacement(callee, node),
             "issue_key": _issue_key(callee, node) if callee in ISSUE_CALLS else "",
             "enclosing": _enclosing_name([n.name for n in chain]),
             "path": path,
@@ -844,7 +956,6 @@ def extract_from_source(
             "params": params,
             "guard": marker_guard(guards, enclosing_func),
         }
-        scope = marker_scope(chain)
         if scope is None:
             yield record
             continue
@@ -910,6 +1021,156 @@ def extract_deprecated_constants(
         }
 
 
+def extract_deprecated_entity_members(
+    path: str, source: bytes, unparsed: list[str] | None = None
+) -> Iterator[dict[str, Any]]:
+    """Read the descriptors registered by an entity base's subclass hook."""
+    tree = _parse_if_interesting(path, source, b"migrate_deprecated_entity_members", unparsed)
+    if tree is None:
+        return
+    imports = build_import_map(tree, top_level=True)
+    module = module_of(path)
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        hook = next(
+            (
+                stmt for stmt in reversed(cls.body)
+                if isinstance(stmt, ast.FunctionDef) and stmt.name == "__init_subclass__"
+            ),
+            None,
+        )
+        if hook is None or not _registers_entity_members(cls.name, hook, imports):
+            continue
+        for stmt in cls.body:
+            if isinstance(stmt, ast.AnnAssign):
+                target = stmt.target
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+            else:
+                continue
+            if not isinstance(target, ast.Name) or not isinstance(stmt.value, ast.Call):
+                continue
+            call = stmt.value
+            func = call.func.value if isinstance(call.func, ast.Subscript) else call.func
+            callee = resolve_imported_name(func, imports)
+            if callee not in _ENTITY_MEMBER_CALLS:
+                continue
+            kwargs = {kw.arg: kw.value for kw in call.keywords}
+            replacement = _literal(call.args[0] if call.args else kwargs.get("replacement"))
+            version = _literal(
+                call.args[1] if len(call.args) > 1 else kwargs.get("breaks_in_ha_version")
+            )
+            if not replacement or not replacement.isidentifier() or not version:
+                continue
+            yield {
+                "callee": callee,
+                "version": version,
+                "symbol": target.id,
+                "module": module,
+                "base": cls.name,
+                "replacement": replacement,
+                "path": path,
+                "line": stmt.lineno,
+            }
+
+
+def _registers_entity_members(
+    base: str, hook: ast.FunctionDef, imports: dict[str, str]
+) -> bool:
+    params = hook.args.posonlyargs + hook.args.args
+    if not params:
+        return False
+    for stmt in hook.body:
+        if isinstance(stmt, (ast.Return, ast.Raise)):
+            break
+        if not isinstance(stmt, ast.Expr) or not isinstance(call := stmt.value, ast.Call):
+            continue
+        if resolve_imported_name(call.func, imports) != f"{_DEPRECATION_HELPER}.migrate_deprecated_entity_members":
+            continue
+        kwargs = {kw.arg: kw.value for kw in call.keywords}
+        child = call.args[0] if call.args else kwargs.get("cls")
+        owner = call.args[1] if len(call.args) > 1 else kwargs.get("base")
+        if isinstance(child, ast.Name) and child.id == params[0].arg:
+            if isinstance(owner, ast.Name) and owner.id == base:
+                return True
+    return False
+
+
+def _entity_package_exports(
+    path: str, source: bytes, unparsed: list[str] | None = None
+) -> Iterator[tuple[str, str]]:
+    """Find exact direct re-exports from modules within a core platform."""
+    if not path.startswith("homeassistant/components/") or path.count("/") != 3:
+        return
+    if not path.endswith("/__init__.py"):
+        return
+    tree = _parse_if_interesting(path, source, b"from ", unparsed)
+    if tree is None:
+        return
+    module = module_of(path)
+    for name, target in build_import_map(tree, top_level=True).items():
+        if target.startswith(".") and not target.startswith(".."):
+            target = f"{module}{target}"
+        if target.startswith(f"{module}.") and target.count(".") > module.count(".") + 1:
+            yield target, f"{module}.{name}"
+
+
+def _entity_member_rule(
+    record: dict[str, Any], release: str, exports: dict[str, list[str]],
+) -> dict[str, Any]:
+    module, base = record["module"], record["base"]
+    name, replacement = record["symbol"], record["replacement"]
+    canonical = f"{module}.{base}"
+    bases = [canonical, *sorted(set(exports.get(canonical, ())))]
+    native_names = [replacement]
+    if record["callee"].endswith(".DeprecatedEntityProperty"):
+        native_names.append(f"_attr_{replacement}")
+    scope = module.removeprefix("homeassistant.").removeprefix("components.")
+    rule_id = f"core-entity-member-{_slug(scope)}-{_slug(base)}-{_slug(name)}"
+    if len(rule_id) > 90:
+        rule_id = f"{rule_id[:77]}-{hashlib.sha256(rule_id.encode()).hexdigest()[:12]}"
+    return {
+        "id": rule_id,
+        "symbol": f"{base}.{name}",
+        "message": (
+            f"Defines `{name}` on a subclass of `{base}`. This stops working in "
+            f"Home Assistant {release}; use `{replacement}` instead."
+        ),
+        "match": {
+            "type": "entity_member",
+            "names": [name],
+            "bases": bases,
+            "native_names": native_names,
+        },
+        "confidence": "high",
+        "replacement": replacement,
+    }
+
+
+def _package_constraints_rule(
+    record: dict[str, Any], release: str
+) -> dict[str, Any]:
+    """Rule payload for ``homeassistant/package_constraints.txt``."""
+    constraints = dict(sorted(record["constraints"].items()))
+    return {
+        "id": "core-package-constraints",
+        "kind": "manifest",
+        "symbol": "package_constraints.txt",
+        "message": (
+            f"Declares a Python package requirement in `manifest.json` that "
+            f"conflicts with Home Assistant {release} `package_constraints.txt`."
+        ),
+        "confidence": "high",
+        "match": {
+            "type": "manifest_requirement",
+            "constraints": constraints,
+        },
+        "replacement": "",
+        "occurrences": len(constraints),
+    }
+
+
 def _import_rule(record: dict[str, Any], release: str) -> dict[str, Any]:
     """The rule for one deprecated import, as ``build_rules`` wants it."""
     symbol = record["symbol"]
@@ -970,15 +1231,15 @@ def _issue_message(callee: str, record: dict[str, Any], release: str) -> str:
 
 
 def _rule_message(
-    imported: dict[str, Any] | None,
+    declared: dict[str, Any] | None,
     matcher: dict[str, Any] | None,
     callee: str,
     symbol: str,
     record: dict[str, Any],
     release: str,
 ) -> str:
-    if imported:
-        return imported["message"]
+    if declared:
+        return declared["message"]
     if callee in ISSUE_CALLS:
         return _issue_message(callee, record, release)
     what = record["what"]
@@ -986,13 +1247,18 @@ def _rule_message(
         return _scoped_message(symbol, release, what)
     if matcher and matcher["type"] in ("call_missing_arg_key", "call_missing_kwarg"):
         return _missing_option_message(matcher, release, what)
-    return what or _message_for(callee, symbol, release)
+    return what or _message_for(
+        callee, symbol, release, record.get("replacement") or ""
+    )
 
 
 def build_rules(
     records: list[dict[str, Any]],
     pending_floor: str,
     discarded: list[dict[str, Any]] | None = None,
+    *,
+    entity_exports: dict[str, list[str]] | None = None,
+    core_version: str = "",
 ) -> list[dict[str, Any]]:
     """Collapse raw call sites into deduplicated, published rules.
 
@@ -1009,19 +1275,31 @@ def build_rules(
 
     for record in sorted(records, key=lambda r: (r["path"], r["line"])):
         callee = record["callee"]
-        version = record["version"]
+        version = record.get("version") or (
+            core_version if callee == "package_constraints" else ""
+        )
         if not VERSION_RE.match(version):
             LOGGER.debug("skipping non-release version %r", version)
             continue
 
         release = normalise_version(version)
         imported = _import_rule(record, release) if callee in DEPRECATED_CONSTANT_CALLS else None
+        member = (
+            _entity_member_rule(record, release, entity_exports or {})
+            if callee in _ENTITY_MEMBER_CALLS else None
+        )
+        pkg_constraints = (
+            _package_constraints_rule(record, release)
+            if callee == "package_constraints"
+            else None
+        )
+        declared = imported or member or pkg_constraints
 
-        if imported:
-            matcher = imported["match"]
-            symbol = imported["symbol"]
-            kind = "import"
-            rule_id = imported["id"]
+        if declared:
+            matcher = declared["match"]
+            symbol = declared["symbol"]
+            kind = declared.get("kind") or ("import" if imported else "attr")
+            rule_id = declared["id"]
         else:
             rejected: list[tuple[str, str]] = []
             matcher = (
@@ -1038,6 +1316,14 @@ def build_rules(
                 if callee in API_DEPRECATION_CALLS
                 else None
             )
+            if matcher is not None and matcher.get("type") == "classbase" and matcher.get("modules") and entity_exports:
+                for base in matcher.get("bases", ()):
+                    for mod in list(matcher["modules"]):
+                        for exported in sorted(set(entity_exports.get(f"{mod}.{base}", ()))):
+                            if exported.endswith(f".{base}"):
+                                exp_mod = exported[: -len(base) - 1]
+                                if exp_mod not in matcher["modules"]:
+                                    matcher["modules"].append(exp_mod)
             if matcher is None and discarded is not None:
                 discarded.extend(
                     {
@@ -1075,7 +1361,11 @@ def build_rules(
 
         existing = by_id.get(rule_id)
         if existing:
-            existing["occurrences"] += 1
+            if pkg_constraints and existing.get("match", {}).get("type") == "manifest_requirement":
+                existing["match"]["constraints"].update(pkg_constraints["match"]["constraints"])
+                existing["occurrences"] = len(existing["match"]["constraints"])
+            else:
+                existing["occurrences"] += 1
             # Keep the earliest (lowest) removal release -- that is the deadline.
             if is_future(existing["breaks_in"], release):
                 existing["breaks_in"] = release
@@ -1085,19 +1375,19 @@ def build_rules(
             id=rule_id,
             kind=kind,
             symbol=symbol,
-            message=_rule_message(imported, matcher, callee, symbol, record, release),
+            message=_rule_message(declared, matcher, callee, symbol, record, release),
             breaks_in=release,
             source=f"homeassistant/{record['path'].split('homeassistant/', 1)[-1]}:{record['line']}"
             if record["path"].startswith("homeassistant/")
             else f"{record['path']}:{record['line']}",
             origin="core-ast",
-            confidence=imported["confidence"] if imported else "medium",
+            confidence=declared["confidence"] if declared else "medium",
             match=matcher,
-            replacement=imported["replacement"] if imported else None,
+            replacement=(declared["replacement"] if declared else record.get("replacement")) or None,
         )
         payload = rule.to_dict()
         payload["expired"] = not is_pending(release, pending_floor)
-        payload["occurrences"] = 1
+        payload["occurrences"] = declared.get("occurrences", 1) if declared else 1
         payload["source_url"] = (
             f"https://github.com/home-assistant/core/blob/dev/{record['path']}"
             f"#L{record['line']}"
@@ -1125,6 +1415,7 @@ def retain_vanished(
     floor: str,
     core_version: str,
     discarded: list[dict[str, Any]],
+    retained_date: str | None = None,
 ) -> list[dict[str, Any]]:
     """Rules this run no longer finds, kept because their removal is still ahead.
 
@@ -1145,6 +1436,10 @@ def retain_vanished(
     # otherwise publish the retired entry beside the one that replaced it.
     found = {rule["id"] for rule in rules} | {rule["symbol"] for rule in rules}
     refused = {entry["symbol"] for entry in discarded}
+    gate_rejected_sources = {
+        r.get("source") for r in rules if not r.get("matchable") and r.get("source")
+    } | {d.get("source") for d in discarded if d.get("source")}
+    stamp_date = retained_date or utc_now_iso()[:10]
     kept: list[dict[str, Any]] = []
     for rule in previous.get("rules", []):
         if rule.get("origin") != "core-ast":
@@ -1156,10 +1451,62 @@ def retain_vanished(
         if rule.get("symbol") in refused:
             continue
         carried = dict(rule)
+        reason = (
+            "gate_rejected"
+            if rule.get("source") and rule["source"] in gate_rejected_sources
+            else "core_deleted"
+        )
         carried.setdefault("retained_since", core_version)
+        carried.setdefault("retained_date", stamp_date)
+        carried.setdefault("retain_reason", reason)
         carried["expired"] = False
         kept.append(carried)
     return kept
+
+
+def extract_from_tarball(
+    tarball: Path, *, core_ver: str | None = None
+) -> tuple[list[dict[str, Any]], dict[str, list[str]], list[str], dict[str, int]]:
+    """Extract all deprecation records and package constraints from a core tarball."""
+    resolved_core = core_ver or core_version(tarball)
+    records: list[dict[str, Any]] = []
+    unparsed: list[str] = []
+    counts = {"files": 0, "imports": 0, "members": 0, "constraints": 0}
+    entity_exports: dict[str, list[str]] = {}
+
+    with tarfile.open(tarball, "r:gz") as archive:
+        for member in archive:
+            if not member.isfile():
+                continue
+            _, _, relative = member.name.partition("/")
+            if relative == "homeassistant/package_constraints.txt":
+                handle = archive.extractfile(member)
+                if handle is not None:
+                    found_constraints = extract_package_constraints(
+                        relative, handle.read(), core_version=resolved_core
+                    )
+                    if found_constraints:
+                        counts["constraints"] += len(found_constraints[0]["constraints"])
+                        records.extend(found_constraints)
+                continue
+            if not relative.startswith("homeassistant/") or not relative.endswith(".py"):
+                continue
+            handle = archive.extractfile(member)
+            if handle is None:
+                continue
+            source = handle.read()
+            counts["files"] += 1
+            records.extend(extract_from_source(relative, source, unparsed))
+            found = list(extract_deprecated_constants(relative, source, unparsed))
+            counts["imports"] += len(found)
+            records.extend(found)
+            found = list(extract_deprecated_entity_members(relative, source, unparsed))
+            counts["members"] += len(found)
+            records.extend(found)
+            for canonical, exported in _entity_package_exports(relative, source, unparsed):
+                entity_exports.setdefault(canonical, []).append(exported)
+
+    return records, entity_exports, unparsed, counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1227,24 +1574,20 @@ def main(argv: list[str] | None = None) -> int:
             latest.rc,
         )
 
-    records: list[dict[str, Any]] = []
-    unparsed: list[str] = []
-    files = 0
-    imports = 0
-    for path, source in iter_core_python(tarball):
-        files += 1
-        records.extend(extract_from_source(path, source, unparsed))
-        # Core announces removals two ways. Reading only report_usage() missed
-        # the DeprecatedAlias class entirely until the #25 log audit found a
-        # real integration warned about one.
-        found = list(extract_deprecated_constants(path, source, unparsed))
-        imports += len(found)
-        records.extend(found)
+    records, entity_exports, unparsed, counts = extract_from_tarball(
+        tarball, core_ver=current
+    )
+    files = counts["files"]
+    imports = counts["imports"]
+    members = counts["members"]
     LOGGER.info(
-        "scanned %d core files, %d deprecation call sites, %d deprecated import(s)",
+        "scanned %d core files, %d deprecation call sites, %d deprecated import(s), "
+        "%d deprecated entity member(s), %d package constraint(s)",
         files,
-        len(records) - imports,
+        len(records) - imports - members - (1 if counts["constraints"] else 0),
         imports,
+        members,
+        counts["constraints"],
     )
     if unparsed:
         LOGGER.warning(
@@ -1256,7 +1599,13 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     discarded: list[dict[str, Any]] = []
-    rules = build_rules(records, latest.floor, discarded)
+    rules = build_rules(
+        records,
+        latest.floor,
+        discarded,
+        entity_exports=entity_exports,
+        core_version=current,
+    )
     discarded.sort(
         key=lambda d: (parse_version(d["breaks_in"]), d["symbol"], d["source"])
     )

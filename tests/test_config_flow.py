@@ -19,6 +19,8 @@ from custom_components.breakage_radar.const import (
     ALERT_WINDOW_CHOICES,
     ALERT_WINDOW_DAYS,
     CONF_ALERT_WINDOW_DAYS,
+    CONF_PREVIEW_TARGET,
+    CONF_SCAN_COMPARISON,
     NAME,
 )
 
@@ -30,10 +32,13 @@ def test_config_flow_shows_a_confirmation_then_creates_one_entry():
     assert form["type"] == "form"
     assert form["step_id"] == "user"
     assert "index_url" in form["description_placeholders"]
+    assert not hasattr(flow, "_unique_id")
 
     created = asyncio.run(flow.async_step_user({}))
     assert created["type"] == "create_entry"
     assert created["title"] == NAME
+    assert flow._unique_id == "breakage_radar"
+    assert flow._raise_on_progress is False
 
 
 def test_options_flow_offers_the_documented_choices():
@@ -61,15 +66,108 @@ def test_options_flow_stores_the_window_as_an_int():
     assert isinstance(result["data"][CONF_ALERT_WINDOW_DAYS], int)
 
 
+def test_preview_target_is_optional_and_validated():
+    flow = BreakageRadarOptionsFlow()
+    for entered, expected in [(" 2027.5 ", "2027.5"), ("", None)]:
+        result = asyncio.run(flow.async_step_init({
+            CONF_ALERT_WINDOW_DAYS: "30", CONF_PREVIEW_TARGET: entered,
+        }))
+        assert result["type"] == "create_entry"
+        assert result["data"].get(CONF_PREVIEW_TARGET) == expected
+
+    invalid = asyncio.run(flow.async_step_init({
+        CONF_ALERT_WINDOW_DAYS: "30", CONF_PREVIEW_TARGET: "2027.13",
+    }))
+    assert invalid["type"] == "form"
+    assert invalid["errors"] == {CONF_PREVIEW_TARGET: "invalid_preview_target"}
+
+
+def test_saved_preview_target_is_only_a_suggestion(monkeypatch):
+    flow = BreakageRadarOptionsFlow()
+    monkeypatch.setattr(flow.config_entry, "options", {
+        CONF_ALERT_WINDOW_DAYS: 30, CONF_PREVIEW_TARGET: "2027.5",
+    })
+    form = asyncio.run(flow.async_step_init())
+    field = next(key for key in form["data_schema"].schema if key == CONF_PREVIEW_TARGET)
+    assert field.description == {"suggested_value": "2027.5"}
+
+    # Home Assistant can omit an optional field after the user clears it.
+    schema = form["data_schema"]
+    values = {CONF_ALERT_WINDOW_DAYS: "30"}
+    if callable(schema):
+        values = schema(values)
+    assert CONF_PREVIEW_TARGET not in values
+    saved = asyncio.run(flow.async_step_init(values))
+    assert CONF_PREVIEW_TARGET not in saved["data"]
+    assert saved["data"][CONF_ALERT_WINDOW_DAYS] == 30
+
+
+def test_comparison_requires_opt_in_and_can_be_turned_off(monkeypatch):
+    flow = BreakageRadarOptionsFlow()
+    for enabled in (False, True):
+        monkeypatch.setattr(flow.config_entry, "options", {CONF_SCAN_COMPARISON: enabled} if enabled else {})
+        form = asyncio.run(flow.async_step_init())
+        field = next(key for key in form["data_schema"].schema if key == CONF_SCAN_COMPARISON)
+        default = field.default
+        assert (default() if callable(default) else default) is enabled
+
+    for value in ({}, {CONF_SCAN_COMPARISON: True}, {CONF_SCAN_COMPARISON: False}):
+        result = asyncio.run(flow.async_step_init({CONF_ALERT_WINDOW_DAYS: "30", **value}))
+        assert result["data"].get(CONF_SCAN_COMPARISON) is (True if value.get(CONF_SCAN_COMPARISON) else None)
+
+
 def test_every_offered_choice_has_a_translated_label(repo_root):
+    from custom_components.breakage_radar.const import (
+        CONF_REPORT_WINDOW_DAYS,
+        CONF_SNOOZE_DAYS,
+        REPORT_WINDOW_CHOICES,
+        SNOOZE_DAYS_CHOICES,
+    )
+
     strings = json.loads(
         (repo_root / "custom_components" / "breakage_radar" / "strings.json").read_text(
             encoding="utf-8"
         )
     )
-    labels = strings["selector"][CONF_ALERT_WINDOW_DAYS]["options"]
-    assert set(labels) == {str(days) for days in ALERT_WINDOW_CHOICES}
-    assert all(label.strip() for label in labels.values())
+    for key, choices in (
+        (CONF_ALERT_WINDOW_DAYS, ALERT_WINDOW_CHOICES),
+        (CONF_REPORT_WINDOW_DAYS, REPORT_WINDOW_CHOICES),
+        (CONF_SNOOZE_DAYS, SNOOZE_DAYS_CHOICES),
+    ):
+        labels = strings["selector"][key]["options"]
+        assert set(labels) == {str(days) for days in choices}
+        assert all(label.strip() for label in labels.values())
+
+
+def test_options_flow_handles_report_window_and_snoozes(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from custom_components.breakage_radar.const import (
+        CONF_REPORT_WINDOW_DAYS,
+        CONF_SNOOZE_DAYS,
+        CONF_SNOOZE_DOMAINS,
+        CONF_SNOOZED_DOMAINS,
+    )
+
+    flow = BreakageRadarOptionsFlow()
+    today = datetime.now(UTC).date()
+    existing_until = (today + timedelta(days=45)).isoformat()
+    expired_until = (today - timedelta(days=1)).isoformat()
+    monkeypatch.setattr(flow.config_entry, "options", {
+        CONF_SNOOZED_DOMAINS: {"kept": existing_until, "expired": expired_until},
+    })
+    result = asyncio.run(flow.async_step_init({
+        CONF_ALERT_WINDOW_DAYS: "30",
+        CONF_REPORT_WINDOW_DAYS: "180",
+        CONF_SNOOZE_DOMAINS: ["kept", "new_one"],
+        CONF_SNOOZE_DAYS: "60",
+    }))
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_REPORT_WINDOW_DAYS] == 180
+    assert result["data"][CONF_SNOOZED_DOMAINS] == {
+        "kept": existing_until,
+        "new_one": (today + timedelta(days=60)).isoformat(),
+    }
 
 
 def test_strings_reference_the_real_entity_id(repo_root):
@@ -105,7 +203,10 @@ def test_every_placeholder_in_strings_is_supplied(repo_root):
     repairs_src = (base / "repairs.py").read_text(encoding="utf-8")
 
     for key, issue in strings["issues"].items():
-        used = set(re.findall(r"\{(\w+)\}", issue["title"] + issue["description"]))
+        text = issue["title"] + issue.get("description", "")
+        for step in (issue.get("fix_flow") or {}).get("step", {}).values():
+            text += step.get("title", "") + step.get("description", "")
+        used = set(re.findall(r"\{(\w+)\}", text))
         for name in used:
             assert f'"{name}"' in repairs_src, (
                 f"issue {key} uses {{{name}}} but repairs.py never supplies it"

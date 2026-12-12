@@ -2,10 +2,21 @@
 
 **Which of my custom integrations stop working, and in which Home Assistant release?**
 
+## Watch the introduction
+
+[![Watch Byte of Geek introduce Breakage Radar on YouTube](https://i.ytimg.com/vi/8aUluWGlRpU/hqdefault.jpg)](https://www.youtube.com/watch?v=8aUluWGlRpU)
+
+[Watch the Breakage Radar walkthrough on YouTube](https://www.youtube.com/watch?v=8aUluWGlRpU).
+Thanks to [Byte of Geek](https://www.youtube.com/@Byteofgeek) for making the
+walkthrough and letting us feature it here. Check out his channel for more
+Home Assistant videos.
+
+## Why Breakage Radar exists
+
 Home Assistant announces API removals a year ahead on the developer blog and marks
-them in code with `breaks_in_ha_version=`. Core integrations get migrated. Custom
-integrations mostly do not — and the author of the integration you installed from HACS
-two years ago may not be reading the developer blog at all.
+them in code with `breaks_in_ha_version=`. Core integrations get migrated.
+Custom integrations don't get those migrations. The maintainer of a community
+integration you installed two years ago may not be reading the developer blog.
 
 Worse, the warning never reaches *you*. In `homeassistant/helpers/frame.py`:
 
@@ -47,19 +58,11 @@ use it, so you can follow along without polling the index. Paste it into a feed 
 or into Home Assistant's own `feedreader` integration; open it in a browser and it
 renders as a page.
 
-**In the published index right now:** all 4 009 HACS repositories crawled
-(3 243 integrations and 766 Lovelace plugins, 27 unreachable), **826 affected**,
-**2 158 findings**, across 8 Home Assistant releases: 10 in 2026.10, 16 in 2026.11,
-11 in 2027.5, 45 in 2027.6, 26 in 2027.7, 588 in 2027.8, 134 in 2027.9 and 216 in 2027.10
-(counted by distinct integration domain). 64 of the 124 announced removals have a
-matcher behind them; the board says so on itself, and lists the other 60 by release
-under "Announced removals with no detector", for the deadline alone. Three markers
-are refused as too vague to match, which the board also states: `InfraredEntity`, a
-class name too short to match on its own, and the two English words the extractor
-used to mistake for keyword names; a short name pinned to its module or scoped to
-its entity base class is matched anyway. Every number comes from a real crawl;
-nothing is seeded or simulated.
-The daily job keeps these moving, and `coverage` in `index.json` is always authoritative.
+**Current coverage:** See the [live board](https://booyaka101.github.io/hass-breakage-radar/)
+or the `coverage` object in [`index.json`](https://booyaka101.github.io/hass-breakage-radar/index.json)
+for repository and finding counts from the latest published crawl. The board also
+lists announced removals without a detector, so you can see their deadlines even
+when Radar cannot check for them.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Booyaka101/hass-breakage-radar/main/images/board.png"
@@ -69,7 +72,7 @@ The daily job keeps these moving, and `coverage` in `index.json` is always autho
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Booyaka101/hass-breakage-radar/main/images/schedule-summary.png"
-       alt="A Home Assistant repair notification listing which custom integrations break in which release, with dates"
+       alt="A Repairs summary showing a future deadline and a newer tag where Radar did not detect the finding"
        width="760">
 </p>
 
@@ -139,27 +142,221 @@ Assistant install.
 
 ## Install (Home Assistant side)
 
-### Via HACS (custom repository)
+### Via Marketplace (Home Assistant 2026.11 and newer)
 
-[![Open your Home Assistant instance and open this repository inside the Home Assistant Community Store.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Booyaka101&repository=hass-breakage-radar&category=integration)
+1. Go to **Settings → Marketplace** and search for **Breakage Radar**.
+2. Open the listing and select **Install**. Follow any restart prompt in **Repairs**.
+3. If setup doesn't open automatically, go to **Settings → Devices & services → Add integration** and select **Breakage Radar**.
 
-Or by hand:
+Breakage Radar is in the default catalog, so you don't need to add the repository
+manually or connect a GitHub account. If you already installed it through HACS,
+Home Assistant [migrates your installation automatically](https://www.home-assistant.io/integrations/marketplace/#coming-from-hacs).
 
-1. HACS → ⋮ → **Custom repositories**
-2. URL `https://github.com/Booyaka101/hass-breakage-radar`, category **Integration**
-3. Install **Breakage Radar**, restart Home Assistant
-4. **Settings → Devices & Services → Add Integration → Breakage Radar** → Submit
+### Via HACS (Home Assistant older than 2026.11)
+
+[![Open Breakage Radar in HACS.](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Booyaka101&repository=hass-breakage-radar&category=integration)
+
+1. Open **HACS** and search for **Breakage Radar**.
+2. Download it and restart Home Assistant.
+3. Go to **Settings → Devices & services → Add integration** and select **Breakage Radar**.
 
 ### Manually
 
 Copy `custom_components/breakage_radar/` into your Home Assistant `config/custom_components/`
 directory and restart, then add the integration from the UI.
 
-The config flow has a single confirmation step. Two settings are available afterwards
-under **Configure**: how far ahead a deadline gets its own notification, and any
-integrations you want left out of the report entirely.
+The config flow has a single confirmation step. Under **Configure** you can
+set the Repairs alert window, exclude integrations or cards, and override
+the Upgrade Preview target.
+
+### Plan an upgrade from diagnostics
+
+Download fresh diagnostics from **Settings → Devices & Services → Breakage Radar**,
+then run this offline helper from a checkout of this repository (Python 3.12+):
+
+```sh
+python -m tools.upgrade_report breakage_radar.json --target-version 2026.12
+```
+
+It separates findings due **on or before** the target release from later findings
+and unknown deadlines. Existing overdue findings are included. Both the Home
+Assistant download envelope and its inner `data` object are accepted. No files
+are uploaded and no network requests are made.
+
+Use `--format json` for the full evidence and `--previous earlier.json` to compare
+observations with an earlier export. A disappeared finding is **not a confirmed
+fix**: rules, coverage, and installed code may have changed. The comparison ignores
+line-number moves but distinguishes rule, file, component kind, and deadline.
+Text and JSON comparisons include newly and no-longer-observed findings with
+locations. Text output explicitly labels incomplete comparisons.
+Repeated matches in a file are counted; unmatched locations are representative
+when line numbers have moved, not proven added or removed lines. Coverage gaps
+in either export make the comparison incomplete. Unchanged locations are matched
+first. A historical baseline is not rejected solely for being old; its missing
+metadata, failed scans, or partial coverage still make the comparison incomplete.
+
+The index must have a valid timezone-aware timestamp and be no more than seven
+days old. Use `--max-index-age-days N` to choose another age limit. Future-dated
+indexes (beyond five minutes of clock skew) are flagged too. This checks the index
+date, not when your installed files were last scanned.
+
+Local scans have a separate one-day limit (`--max-scan-age-days N`). Their
+completion times and index-generation context are exported, along with discovered
+integration versions at scan time. Missing context, a changed index generation,
+changed discovered versions, failed coordinator updates, or an in-progress scan
+make coverage incomplete. These are scan/discovery labels, not cryptographic
+proof of the installed bytes. Card versions are not established by discovery.
+
+Exit codes: **0** means no known findings due by the target, **1** means findings
+are due, and **2** means incomplete coverage or invalid input. Coverage gaps take
+precedence over exit 1, but known findings are still shown. Truncated exports,
+unknown components, ignored components, skipped files, and index-only evidence
+are called out rather than treated as clean.
+
+Diagnostics from the updated integration include local per-component coverage,
+including card parse errors, size-cap skips, and unreadable directories. Older
+exports remain readable, but missing coverage is flagged as incomplete. Update
+the integration and download fresh diagnostics to obtain these fields. Detailed
+coverage is not added to sensor attributes or the recorder. Text output escapes
+terminal controls and non-ASCII characters; JSON preserves evidence as escaped
+strings.
+
+**No known findings is not a guarantee of compatibility.** This reads a saved
+scan of known static rules, not your current installation. Check the index date
+and re-scan before upgrading. These diagnostics do not establish fixed integration
+releases. Keep exports private: they contain component names, versions, and paths.
+The helper does not change Home Assistant, its alerts, or your installed files.
+The integration also preserves the newer index if a refresh overlaps a background
+scan, and keeps the scan-time version label on retained findings. Alert thresholds
+and settings are unchanged.
 
 ### What you get
+
+To check an upgrade, open **Settings → Devices & services → Breakage Radar → 1 service**.
+Home Assistant calls the link **1 service**. On that page, read **Upgrade preview**
+and **Next step** alongside **Home Assistant target** and the two counts:
+**Affected integrations** counts integrations across all deadlines, while
+**Target blockers** counts integrations and cards due by the selected release.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Booyaka101/hass-breakage-radar/main/images/upgrade-preview-service.png"
+       alt="Breakage Radar service page showing Scan now, Home Assistant 2026.12 as the target, and one target blocker"
+       width="760">
+</p>
+
+In this test setup, two integrations have findings, but only one blocks the
+selected release.
+
+The target defaults to the next stable release. To check a
+different release, open the integration's options and enter a release series
+such as `2027.5`. Clear that field to return to the automatic target. This
+doesn't change the Repairs alert window. Later deadlines still appear in
+**Repairs** and don't count as blockers for the selected target.
+
+After updating a custom integration or card, press **Scan now** on the same
+service page. **No known blockers** means Radar found none for that target in
+the code and rules it checked. If some installed code couldn't be checked,
+**No blockers found in available checks** means just that. Neither result
+guarantees that an upgrade will work. The preview distinguishes limited
+coverage from an outdated index or a failed check. **Last checked** advances
+after a completed partial scan. Its **Last full local scan** attribute only advances after a
+current local check without coverage gaps. Both reset when Radar reloads.
+If an installation changes during a check, run **Scan now** again before
+relying on the result. Findings without a removal date stay in Repairs but
+are not counted as target blockers or treated as already broken.
+
+Select **Upgrade preview**, then open its **⋮ menu → Details** to see coverage:
+checked locally, partially checked, public index only (not checked locally), or not checked. A
+minified or compressed card bundle may have a public index match by repository
+name. This does not verify the installed version or bundle, and repeating the
+scan on the same files will not change that limitation. If the public index
+reports that it checked zero files, the card stays unchecked. Card coverage describes
+files discovered under `www/community`, not the resources loaded by a dashboard.
+In **Target blockers → ⋮ → Details**,
+you can see the installed version when known, the removal deadline, and links
+to the best available evidence. A checked tag or closed report is not proof
+that a fix shipped. Each list shows up to four entries to stay within Home Assistant's
+16 KB recorder attribute limit. For the full lists, enable the optional **Breakage Radar**
+sidebar panel in integration options (which displays the full coverage breakdown and
+all coverage gaps) or use **Download diagnostics** on the integration page. A partial
+recheck keeps warnings it could not verify and clears independently verified fixes.
+
+#### `binary_sensor.breakage_radar_upgrade_blockers` states
+
+The **Upgrade blockers** problem binary sensor summarizes upgrade readiness for your
+selected Home Assistant target:
+
+| State | Meaning |
+|---|---|
+| `on` | At least one target blocker was found (`blocker_count > 0`), even when local coverage is incomplete. |
+| `off` | Zero target blockers were found after a complete local scan (`full_local_scan` is true). |
+| `unknown` | The scan completed normally with zero known blockers, but local coverage was limited (for example minified card bundles or unconfirmed matches), so a clean upgrade cannot be confirmed. |
+| `unavailable` | A scan is currently running (`checking`), the index download failed, or the local scan or index is `stale` or `failed`. |
+
+When there are current target blockers or cards Radar could not fully check,
+the **Upgrade preview** details also show a short checklist. Review blockers in
+deadline order. On the target release, open dashboards that use the listed cards,
+check that they display correctly, and try the controls you rely on. Press
+**Scan now** after changing installed packages. If either details view has more
+rows than it can show, use **Download diagnostics** for the full list. The
+checklist does not recommend package versions or certify that an upgrade will work.
+
+#### Compare scans before and after changing packages
+
+This feature is experimental and off by default. To try it, open Breakage
+Radar's integration options and turn on **Enable experimental scan comparison**.
+Turning it off removes the comparison controls and restores the usual scan
+behavior. Your custom entity names and IDs are kept, and your last saved
+baseline stays on this Home Assistant instance if you want to resume later.
+
+On the Breakage Radar service page, run **Scan now** and wait for it to finish.
+Press **Save scan baseline** before changing integrations or cards. After
+making changes, press **Scan now** again and open **Scan comparison → ⋮ → Details**.
+Radar keeps one baseline on this Home Assistant instance until you replace it.
+**Scan now** reads the files again. Scheduled checks may reuse cached results;
+if they do, run a fresh scan to compare or save a baseline.
+If you are comparing across a Home Assistant upgrade, set the same explicit
+preview target for both scans instead of letting the target advance automatically.
+
+**Not found in comparable local checks** means Radar no longer found that rule
+for the component. It does not certify a fix. If the target, rules or component
+inventory changed, the scan failed, or Radar could not fully check that
+component, missing findings are listed as **Could not reverify** instead. The
+same public index finding in both scans is not a local confirmation. Details
+shows what each scan reported for findings Radar could not reverify. The
+comparison does not change Repairs. Get the full comparison under **Download
+diagnostics** on the integration page.
+
+#### Optional: Pin Upgrade preview to your sidebar
+
+For a verdict-first view, use the [native dashboard example](examples/upgrade-preview-dashboard.yaml).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Booyaka101/hass-breakage-radar/main/images/upgrade-preview-dashboard-mobile.png"
+       alt="Optional mobile dashboard showing one known blocker, an incomplete scan, a See findings link, and a Scan now button"
+       width="390">
+</p>
+
+The mobile example shows a partial check: Radar found one target blocker and
+could not check all installed code.
+
+1. As a Home Assistant administrator, go to **Settings → Dashboards** and add a
+   dashboard from scratch named **Upgrade preview**. Set its URL to
+   `radar-preview` and enable **Show in sidebar**.
+2. Open the new dashboard and choose **Edit dashboard → ⋮ → Raw configuration
+   editor**. Replace its contents with the example YAML and save. If your
+   Breakage Radar entity IDs differ, find them under **Settings → Devices &
+   services → Entities** and replace their IDs throughout the YAML. If you
+   use a different dashboard URL, replace `/radar-preview/` in the links
+   and the back path, too.
+3. Open **Upgrade preview** from the sidebar. **See findings** opens the
+   blockers and coverage gaps; **See coverage details** is available for a
+   limited check with no known blockers. **Scan history and scope** is available when
+   there are no findings to show. A failed download links back to earlier
+   warnings in **Repairs** rather than showing them as current results.
+
+The example uses built-in cards only and leaves existing dashboards and the
+integration's service page unchanged.
 
 `sensor.breakage_radar_affected` — the number of installed custom integrations with at
 least one finding. The full report, including every message and link, is one click away
@@ -215,8 +412,8 @@ A domain that is nowhere in the index but parses clean locally lands in
 the clean count; only a domain **neither** side could analyse stays in
 `not_analysed`. `files_scanned`, `unparsed_files` and
 `skipped_files` make a truncated scan visible — it is never silently reported
-as clean. The scan runs in an executor and is cached on each integration's file
-count, newest mtime, total size and the rules fingerprint, so the 12-hourly
+as clean. The scan runs in an executor and is cached on each file's path and
+metadata plus the rules fingerprint, so the 12-hourly
 refresh re-parses nothing that has not changed.
 
 ### Three levels, so a year-out deadline is not shouted at you
@@ -243,13 +440,14 @@ The summary tells you which integration breaks when, not just how many:
        width="760">
 </p>
 
-Each per-integration notification links to that integration's releases page and to a
-search for an existing report of the same deprecation, so you can add a reaction
-instead of filing a duplicate:
+When Radar knows the upstream repository, an individual notification links to
+releases and to the related issue or an issue search. In this example, GitHub
+marks the issue completed, but that doesn't tell you whether a fix shipped.
+Both Repairs dialogs shown here use test integrations.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Booyaka101/hass-breakage-radar/main/images/integration-notification.png"
-       alt="A notification for a single integration, linking to its releases, to existing reports and to the Home Assistant change"
+       alt="An individual Repairs warning linking to a closed upstream issue without saying that a fix shipped"
        width="760">
 </p>
 
@@ -527,6 +725,16 @@ an exact module has no receiver to infer, so the 18-character gate does not appl
 are keyed on the deprecating module, never the symbol alone, because the same name
 imported from the replacement path is the fix rather than the problem.
 
+Core's `DeprecatedEntityProperty` and `DeprecatedEntityAttr` declarations become
+`entity_member` rules when the base class registers them in `__init_subclass__`.
+Radar checks direct definitions on subclasses it can trace to that exact Home
+Assistant base, including imported base classes and mixins in the same
+integration. It reports the definition Home Assistant would pick, not every
+class that inherits it. It can follow explicit local generic bases and imports
+chosen by a proven `TYPE_CHECKING` branch. It does not infer dynamic definitions,
+instance accesses, or inheritance through external dependencies. If an
+unresolved base could win over an inherited member, Radar does not flag it.
+
 Core deletes a deprecation shim in the release it removes the API in, so the marker a
 rule was read from disappears at the moment the rule matters most: the API is already
 gone on `dev`, and the repositories still calling it break on the release everybody is
@@ -602,6 +810,7 @@ an implausible fraction of the catalogue is visible rather than quietly taxing e
 | `moduledef` | a module-level `def`/`async def` with one of `names` |
 | `classbase` | a `class` deriving from one of `bases` |
 | `attr` | a property or `_attr_` assignment named in `names` |
+| `entity_member` | a class member in `names` on a subclass of an exact imported base in `bases`, unless the same class supplies one of the replacements in `native_names` |
 | `attr_access` | reading `something.<name>` |
 | `attr_access_typed` | reading `something.<name>` where the receiver is first proved, by single-file inference, to come from the helper module the matcher names — built for `DeviceEntry.config_entries`, whose name collides with `hass.config_entries` |
 | `container_use` | a *deprecated use* of a container attribute on a proved registry: subscription, a lookup method, or membership by device id on `registry.devices`. Iterating the very same attribute stays supported |
@@ -735,10 +944,10 @@ only file was skipped reads as *not analysed*, never as clean. A TypeScript
 card that ships both its source and its bundle is deduplicated to one finding
 per rule, pointing at the source file.
 
-On your own box the integration scans `www/community/**`, where HACS installs
-cards, with the same rules, and raises the same Repairs issues with the card
-name in the title. A card installed only as a minified bundle falls back to
-the index's verdict on its source repository.
+On your own box the integration scans `www/community/**`, where Marketplace
+and HACS install cards. It uses the same rules and raises Repairs issues with
+the card name in the title. A card installed only as a minified bundle falls
+back to the index's verdict on its source repository.
 
 ---
 
@@ -784,7 +993,29 @@ An affected integration may also carry `upstream`, recording what its own
 repository says: whether it is archived, whether it accepts issues, and the most
 relevant existing report if there is one. That is what lets a notification say
 "already reported, add a reaction there" instead of sending everybody to open
-the same issue. It is optional, so an older index simply lacks it.
+the same issue. A closed issue can include GitHub's closure reason, but even
+“completed” is not evidence that a fix shipped. This metadata is optional.
+
+Repairs and confirmed Upgrade preview blockers require a match in the installed
+source. Matches from the public index alone, or matches whose receiver or
+operation could not be verified, are listed for review instead. Radar skips
+recognised older-version fallbacks, but a scan is not a runtime test. These
+rules for Home Assistant notifications do not change the CLI's exit-code policy.
+An out-of-date or failed scan cannot open a new Repair or mark an installed
+component clean. A previously confirmed Repair can stay visible with a note
+until a fresh scan can recheck it, but is not carried over to a known new
+integration version.
+
+If a local scan still finds a problem in an installed integration, Repairs can
+point to a newer HACS catalog tag whose source Radar scanned without detecting
+the finding. Evidence is specific to that Python finding: other findings can
+still be present in the tag. It appears in individual alerts or in the summary
+for later deadlines. The optional `release_scans` index field maps a domain to
+`[repository, tag, manifest_version]`. Radar does not use branch fallbacks,
+prerelease version strings, incomplete Python scans, or outdated rules as
+upgrade evidence. Check the tag in Marketplace (or HACS on older versions).
+It is not a compatibility guarantee or a reason to clear the warning for the
+installed copy. Tags appear as the normal crawler revisits repositories.
 
 A search hit only becomes that report if its **title** says so, by naming the
 deprecated symbol, by using a word like "deprecated" or "removed", or by naming a
@@ -796,9 +1027,10 @@ The fact records `checked_utc`, and a crawl re-asks every affected repository wh
 fact is more than a week old, up to a few hundred a run. Facts found under a term
 their rule no longer asks for go first, then the oldest. A repository
 that never cuts another release is never rescanned, so without that its issue link
-would stay published for good, however wrong it had gone. When the search does not
-come back with the report already on file, that issue is fetched by number: an issue
-drops out of a ten-hit search on its own, but a 404 means it is really gone. What
+would stay published for good, however wrong it had gone. The report already
+on file is fetched by number unless search finds a better candidate. Searching
+can fail, miss a report, or lag a closure or reopening. A 404 on direct lookup
+means the report is gone. What
 survives a 404 is only what says not to file there, that the repository was archived
 or had issues turned off. The report link goes with the tracker it pointed into.
 
@@ -897,7 +1129,7 @@ real package is used instead.
   4 009-repo catalogue has been visited so far. Since 1.1.0 this matters less on your
   own box: whatever the crawl has not reached, the integration scans locally with the
   same rules.
-* **The local scan is bounded.** Per integration it reads at most 400 Python files of
+* **The local scan is bounded.** Per integration it reads at most 600 Python files of
   up to 1 MB each; anything beyond that is counted in `skipped_files` and the domain is
   reported unknown rather than clean.
 * **The local scan parses with your box's own Python.** An installed file using syntax
@@ -990,7 +1222,9 @@ person who can actually fix a finding:
 It annotates the exact line and writes a job summary, and by default it does **not**
 fail the job — a removal scheduled for 2027.8 turning an unrelated pull request red is
 how a check gets deleted from a workflow file. `fail-on: imminent` gates on what is
-close; `fail-on: any` is the strict gate. Inputs are documented in
+close; `fail-on: any` blocks on every finding. To prepare for a specific Home
+Assistant release, use `fail-on: target` with `target-version`; later removals
+still appear as warnings. Inputs are documented in
 [the authors' guide](guides/for-integration-authors.md#in-your-ci-as-a-github-action).
 
 ### Withdrawing a repository from the crawl

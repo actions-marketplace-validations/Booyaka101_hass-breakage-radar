@@ -93,6 +93,11 @@ def test_payload_validates_against_schema_1(payload):
     assert validate_index(payload) == []
 
 
+@pytest.mark.parametrize("field", [[], {"example": "tag"}, {"example": ["repo", "tag", 1]}])
+def test_invalid_optional_release_scan_metadata_is_rejected(payload, field):
+    assert validate_index({**payload, "release_scans": field})
+
+
 def test_expired_rules_are_not_published(payload):
     assert [rule["id"] for rule in payload["rules"]] == [
         "legacy-device-tracker-platform"
@@ -660,3 +665,82 @@ def test_a_lovelace_card_counts_as_clean_and_as_unreachable():
     assert coverage["by_category"]["plugin"]["unreachable"] == 1
     assert coverage["repos_clean"] == 2
     assert coverage["repos_unreachable"] == 2
+
+
+def test_card_name_collision_is_exported_even_if_one_repository_is_unreachable():
+    findings = {"repos": {
+        "one/example": {"category": "plugin", "status": "scanned", "findings": []},
+        "two/Example": {"category": "plugin", "status": "unreachable", "findings": []},
+    }}
+    payload = build_payload(RULES_DOC, findings, CATALOG_DOC)
+    assert payload["clean_cards"] == ["example"]
+    assert payload["ambiguous_card_names"] == ["example"]
+
+
+def test_card_index_distinguishes_zero_files_from_positive_or_legacy_counts():
+    findings = {"repos": {
+        f"example/{name}": {"category": "plugin", "status": "scanned", "findings": [], **stats}
+        for name, stats in (
+            ("bundled", {"files_scanned": 0, "skipped_minified": 1}),
+            ("sources", {"files_scanned": 2}),
+            ("legacy", {}),
+        )
+    }}
+    payload = build_payload(RULES_DOC, findings, CATALOG_DOC)
+    assert payload["clean_cards"] == ["legacy", "sources"]
+    assert payload["unverified_minified_cards"] == ["bundled"]
+    assert payload["zero_file_card_scans"] == ["bundled"]
+
+
+def test_source_verified_plugin_and_ambiguous_clean_cards():
+    """Issue #111: source_verified plugins promote to clean_cards and ambiguous clean repos are indexed."""
+    findings = {"repos": {
+        "thomasloven/lovelace-auto-entities": {
+            "category": "plugin",
+            "status": "scanned",
+            "files_scanned": 18,
+            "skipped_minified": 1,
+            "source_verified": True,
+            "findings": [],
+        },
+        "owner/config-only": {
+            "category": "plugin",
+            "status": "scanned",
+            "files_scanned": 1,
+            "skipped_minified": 1,
+            "findings": [],
+        },
+        "mlamberts78/weather-chart-card": {
+            "category": "plugin",
+            "status": "scanned",
+            "files_scanned": 5,
+            "skipped_minified": 1,
+            "source_verified": True,
+            "findings": [],
+        },
+        "tomtom13/weather-chart-card": {
+            "category": "plugin",
+            "status": "scanned",
+            "files_scanned": 9,
+            "skipped_minified": 1,
+            "source_verified": True,
+            "findings": [],
+        },
+    }}
+    payload = build_payload(RULES_DOC, findings, CATALOG_DOC)
+    assert "lovelace-auto-entities" in payload["clean_cards"]
+    assert "config-only" in payload["unverified_minified_cards"]
+    assert "lovelace-auto-entities" not in payload["unverified_minified_cards"]
+    assert payload["ambiguous_card_names"] == ["weather-chart-card"]
+    assert payload["ambiguous_clean_cards"] == {
+        "weather-chart-card": [
+            "mlamberts78/weather-chart-card",
+            "tomtom13/weather-chart-card",
+        ]
+    }
+    from tools.build_index import build_badges
+
+    assert validate_index(payload) == []
+    badges = build_badges(payload, findings)
+    assert badges["repos"]["thomasloven/lovelace-auto-entities"]["status"] == "clean"
+    assert badges["repos"]["owner/config-only"]["status"] == "unverified_minified"

@@ -10,23 +10,39 @@ a scan that checked nothing has proven nothing.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import json
 import os
+import posixpath
+import zlib
 from collections.abc import Callable, Iterator
+from functools import partial
 from typing import Any
 
-from .discovery import IGNORED_DIRECTORIES, _manifest_domain
+from .discovery import (
+    IGNORED_DIRECTORIES,
+    discover_card_inventory,
+    read_component_manifest,
+)
 from .rules_engine import (
     ENGINE_VERSION,
     JS_SUFFIXES,
+    MAX_SOURCEMAP_BYTES,
     ScanStats,
+    decode_inline_sourcemap,
     dedupe_js_findings,
+    extract_sourcemap_data,
     load_rules,
     looks_minified_js,
     match_js_source,
-    match_source,
+    scan_sources,
+    sourcemap_comment_target,
 )
+
+#: Strict upper bound for in-memory .js.gz decompression and .js.map reads.
+MAX_DECOMPRESSED_BYTES = MAX_SOURCEMAP_BYTES
 
 #: Matches the crawler's VENDOR_MARKERS so both sides judge the same files.
 UNSCANNED_DIRECTORIES = IGNORED_DIRECTORIES | frozenset(
@@ -34,7 +50,7 @@ UNSCANNED_DIRECTORIES = IGNORED_DIRECTORIES | frozenset(
 )
 
 
-def _rules_fingerprint(rules_payload: list[dict[str, Any]], current_version: str) -> str:
+def rules_fingerprint(rules_payload: list[dict[str, Any]], current_version: str) -> str:
     """Cache key covering everything that can change a scan's outcome.
 
     A rules update, an engine change or a Home Assistant upgrade all invalidate
@@ -42,7 +58,13 @@ def _rules_fingerprint(rules_payload: list[dict[str, Any]], current_version: str
     """
     digest = hashlib.sha256()
     digest.update(f"engine={ENGINE_VERSION};current={current_version};".encode())
-    digest.update(json.dumps(rules_payload, sort_keys=True, default=str).encode())
+    # The public index updates these counts as repositories are rescanned.
+    # They never affect which findings the local scanner returns.
+    rules = [
+        {key: value for key, value in rule.items() if key not in ("hits", "repos_hit")}
+        for rule in rules_payload
+    ]
+    digest.update(json.dumps(rules, sort_keys=True, default=str).encode())
     return digest.hexdigest()[:16]
 
 
@@ -88,7 +110,8 @@ def _is_python(name: str) -> bool:
 def _is_card_source(name: str) -> bool:
     # A .d.ts declares the API rather than calling it, so it can only produce
     # a finding nobody can act on.
-    return name.endswith(JS_SUFFIXES) and not name.endswith(".d.ts")
+    source = name.removesuffix(".gz")
+    return source.endswith(JS_SUFFIXES) and not source.endswith(".d.ts")
 
 
 def _signature(
@@ -99,19 +122,21 @@ def _signature(
     max_bytes: int,
 ) -> tuple[Any, ...]:
     """What a cached result stays valid for: the same files, rules and caps."""
-    newest_mtime = 0
-    total_size = 0
-    for absolute, _relative in files:
+    stamps = []
+    for absolute, relative in files:
         try:
             stat = os.stat(absolute)
         except OSError:
+            stamps.append((absolute, relative, None))
             continue
-        newest_mtime = max(newest_mtime, stat.st_mtime_ns)
-        total_size += stat.st_size
+        # Aggregate size and newest mtime miss same-size edits to older files
+        # and renames. Paths also matter because findings contain file names.
+        stamps.append(
+            (absolute, relative, stat.st_mtime_ns, stat.st_ctime_ns,
+             stat.st_size, stat.st_mode, stat.st_ino)
+        )
     return (
-        len(files),
-        newest_mtime,
-        total_size,
+        tuple(stamps),
         unreadable_dirs,
         fingerprint,
         max_files,
@@ -132,7 +157,12 @@ def _cached(
         return result, True
     result = compute()
     if cache is not None:
-        cache[key] = (signature, dict(result))
+        # Read failures can recover without a metadata change. Retry rather
+        # than persisting a partial result under an otherwise valid signature.
+        if result.get("unparsed_files") or result.get("unreadable_directories"):
+            cache.pop(key, None)
+        else:
+            cache[key] = (signature, dict(result))
     return result, False
 
 
@@ -145,23 +175,25 @@ def _read_files(
 ) -> Iterator[tuple[str, bytes]]:
     """Yield ``(relative, raw bytes)`` for every file inside the caps.
 
-    Whatever it refuses is counted in ``counts``: anything past the caps under
-    ``skipped_files``, anything the OS would not hand over under ``unreadable``.
+    Count the two limits separately so a user can tell which one was reached.
     A truncated scan is never allowed to read as a clean one, so the caller
     turns those counts into a verdict.
     """
     for position, (absolute, relative) in enumerate(files):
         if position >= max_files:
-            counts["skipped_files"] += len(files) - position
+            counts["file_count_skips"] += len(files) - position
             return
         try:
-            if os.path.getsize(absolute) > max_bytes:
-                counts["skipped_files"] += 1
-                continue
             with open(absolute, "rb") as handle:
-                raw = handle.read()
+                if os.fstat(handle.fileno()).st_size > max_bytes:
+                    counts["file_size_skips"] += 1
+                    continue
+                raw = handle.read(max_bytes + 1)
         except OSError:
             counts["unreadable"] += 1
+            continue
+        if len(raw) > max_bytes:
+            counts["file_size_skips"] += 1
             continue
         # Outside the try: an OSError raised downstream is not a read failure.
         yield relative, raw
@@ -175,6 +207,7 @@ def _scan_domain(
     *,
     max_files: int,
     max_bytes: int,
+    manifest_sources: tuple[tuple[str, str], ...] = (),
 ) -> dict[str, Any]:
     """Run the matchers over one component directory. Never raises.
 
@@ -182,18 +215,22 @@ def _scan_domain(
     keys the result by the manifest domain, which can differ in a fork.
     """
     stats = ScanStats()
-    findings: list[dict[str, Any]] = []
-    counts = {"skipped_files": 0, "unreadable": 0}
+    counts = {"file_count_skips": 0, "file_size_skips": 0, "unreadable": 0}
 
-    for relative, source in _read_files(
-        files, max_files=max_files, max_bytes=max_bytes, counts=counts
-    ):
-        scan_path = f"custom_components/{directory_name}/{relative}"
-        findings.extend(
-            finding.to_dict() for finding in match_source(scan_path, source, rules, stats)
+    sources = (
+        (f"custom_components/{directory_name}/{relative}", source)
+        for relative, source in _read_files(
+            files, max_files=max_files, max_bytes=max_bytes, counts=counts
         )
+    )
+    findings = [
+        finding.to_dict()
+        for finding in scan_sources(
+            sources, (), rules, stats, manifest_sources=manifest_sources
+        )
+    ]
 
-    skipped_files = counts["skipped_files"]
+    skipped_files = counts["file_count_skips"] + counts["file_size_skips"]
     unparsed = len(stats.syntax_errors) + counts["unreadable"]
     reason = ""
     if findings:
@@ -215,8 +252,11 @@ def _scan_domain(
         status = "unknown"
         reason = (
             f"scan truncated: {skipped_files} of {len(files)} Python file(s) "
-            "skipped by the size caps"
+            "skipped by the scan limits"
         )
+    elif stats.files_scanned == 0:
+        status = "unknown"
+        reason = "no Python source files found"
     else:
         status = "clean"
 
@@ -226,7 +266,11 @@ def _scan_domain(
         "findings": findings,
         "files_scanned": stats.files_scanned,
         "unparsed_files": unparsed,
+        "unreadable_directories": unreadable_dirs,
         "skipped_files": skipped_files,
+        "file_count_skips": counts["file_count_skips"],
+        "file_size_skips": counts["file_size_skips"],
+        "source_files": len(files),
         "cached": False,
     }
 
@@ -236,7 +280,7 @@ def scan_installed(
     rules_payload: list[dict[str, Any]],
     *,
     current_version: str,
-    max_files: int = 400,
+    max_files: int = 600,
     max_bytes: int = 1_000_000,
     cache: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
@@ -249,20 +293,28 @@ def scan_installed(
 
     A symlinked component directory is followed (the dev-checkout pattern),
     its symlinked subdirectories are not. ``cache`` maps domain to
-    (signature, result), keyed on file count, newest mtime, size and the rules
+    (signature, result), keyed on each file's path and metadata plus the rules
     fingerprint, so a refresh re-parses only what changed.
     """
-    fingerprint = _rules_fingerprint(rules_payload, current_version)
-    rules = [rule for rule in load_rules(rules_payload) if rule.matchable]
+    fingerprint = rules_fingerprint(rules_payload, current_version)
+    rules = [
+        rule for rule in load_rules(rules_payload)
+        if rule.matchable and rule.match.get("type") != "js"
+    ]
 
     domains: dict[str, dict[str, Any]] = {}
+    versions: dict[str, str] = {}
     totals = {"files_scanned": 0, "unparsed_files": 0, "skipped_files": 0}
     cached_domains = 0
 
+    discovery_incomplete = False
     try:
         entries = sorted(os.scandir(custom_components_dir), key=lambda e: e.name)
+    except FileNotFoundError:
+        entries = []
     except OSError:
         entries = []
+        discovery_incomplete = True
 
     for entry in entries:
         try:
@@ -273,32 +325,45 @@ def scan_installed(
             ):
                 continue
         except OSError:
+            discovery_incomplete = True
             continue
 
-        domain = _manifest_domain(entry.path, entry.name)
+        domain, version, manifest_text = read_component_manifest(entry.path, entry.name)
         files, unreadable_dirs = _walk(entry.path, _is_python)
+        sig_files = list(files)
+        manifest_sources: tuple[tuple[str, str], ...] = ()
+        if manifest_text is not None:
+            sig_files.append((os.path.join(entry.path, "manifest.json"), "manifest.json"))
+            manifest_sources = (
+                (f"custom_components/{entry.name}/manifest.json", manifest_text),
+            )
         result, was_cached = _cached(
             cache,
             domain,
-            _signature(files, unreadable_dirs, fingerprint, max_files, max_bytes),
-            lambda: _scan_domain(
+            _signature(sig_files, unreadable_dirs, fingerprint, max_files, max_bytes),
+            partial(
+                _scan_domain,
                 entry.name,
                 files,
                 unreadable_dirs,
                 rules,
                 max_files=max_files,
                 max_bytes=max_bytes,
+                manifest_sources=manifest_sources,
             ),
         )
         cached_domains += was_cached
 
         domains[domain] = result
+        versions[domain] = version
         totals["files_scanned"] += result["files_scanned"]
         totals["unparsed_files"] += result["unparsed_files"]
         totals["skipped_files"] += result["skipped_files"]
 
     return {
         "domains": domains,
+        "manifest_versions": versions,
+        "discovery_incomplete": discovery_incomplete,
         "files_scanned": totals["files_scanned"],
         "unparsed_files": totals["unparsed_files"],
         "skipped_files": totals["skipped_files"],
@@ -314,6 +379,132 @@ def scan_installed(
     }
 
 
+def _is_minified_safe(rule: Any) -> bool:
+    """True when a rule can run reliably on minified JS bundles."""
+    if getattr(rule, "minified_safe", False):
+        return True
+    match = getattr(rule, "match", None)
+    return isinstance(match, dict) and bool(match.get("minified_safe"))
+
+
+def _companion_map_path(absolute_path: str) -> str | None:
+    """Return an existing ``.map`` companion path for a JS or gzipped JS file."""
+    candidates = (
+        [f"{absolute_path[:-3]}.map", f"{absolute_path}.map"]
+        if absolute_path.endswith(".gz")
+        else [f"{absolute_path}.map"]
+    )
+    for candidate in candidates:
+        try:
+            if os.path.isfile(candidate):
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _card_signature_files(files: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Include companion and sibling ``.map`` files in the cache signature."""
+    entries = list(files)
+    seen = {absolute for absolute, _ in files}
+    dirs_checked: set[str] = set()
+    for absolute, relative in files:
+        if map_path := _companion_map_path(absolute):
+            if map_path not in seen:
+                seen.add(map_path)
+                entries.append((map_path, f"{relative}.map"))
+        parent = os.path.dirname(absolute)
+        if parent and parent not in dirs_checked:
+            dirs_checked.add(parent)
+            try:
+                for name in sorted(os.listdir(parent)):
+                    if not name.endswith(".map"):
+                        continue
+                    candidate = os.path.join(parent, name)
+                    if candidate not in seen and os.path.isfile(candidate):
+                        seen.add(candidate)
+                        rel_dir = posixpath.dirname(relative)
+                        rel_map = f"{rel_dir}/{name}" if rel_dir else name
+                        entries.append((candidate, rel_map))
+            except OSError:
+                continue
+    return entries
+
+
+def _decode_card_bytes(
+    raw: bytes, *, compressed: bool, max_decompressed: int = MAX_DECOMPRESSED_BYTES
+) -> tuple[str | None, str]:
+    """Decompress optional gzip and decode UTF-8 strictly.
+
+    Returns ``(text, error_kind)`` where ``error_kind`` is ``""``,
+    ``"compressed_cap"``, or ``"unreadable"``.
+    """
+    payload = raw
+    if compressed:
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+                payload = gz.read(max_decompressed + 1)
+        except (gzip.BadGzipFile, EOFError, OSError, zlib.error):
+            return None, "unreadable"
+        if len(payload) > max_decompressed:
+            return None, "compressed_cap"
+    try:
+        return payload.decode("utf-8"), ""
+    except UnicodeDecodeError:
+        return None, "unreadable"
+
+
+def _read_sourcemap_sources(
+    map_path: str, max_bytes: int = MAX_DECOMPRESSED_BYTES
+) -> tuple[list[tuple[str, str]], bool]:
+    """Read ``sourcesContent`` entries from a ``.js.map`` within ``max_bytes``.
+
+    Returns ``(extracted_sources, fully_covered)``.
+    """
+    try:
+        with open(map_path, "rb") as handle:
+            if os.fstat(handle.fileno()).st_size > max_bytes:
+                return [], False
+            raw = handle.read(max_bytes + 1)
+    except OSError:
+        return [], False
+    return extract_sourcemap_data(
+        raw, max_bytes=max_bytes, excluded_dirs=UNSCANNED_DIRECTORIES
+    )
+
+
+def _sourcemap_from_comment(
+    text: str,
+    abs_path: str,
+    card_root: str,
+    max_bytes: int = MAX_DECOMPRESSED_BYTES,
+) -> tuple[list[tuple[str, str]], bool]:
+    """Resolve inline data-URI or safe relative ``sourceMappingURL`` comments."""
+    target = sourcemap_comment_target(text)
+    if not target:
+        return [], False
+    if target.startswith("data:") and ";base64," in target:
+        return decode_inline_sourcemap(
+            target, max_bytes=max_bytes, excluded_dirs=UNSCANNED_DIRECTORIES
+        )
+    if "://" in target or target.startswith("/") or not abs_path or not card_root:
+        return [], False
+    rel_target = target.split("?", 1)[0].split("#", 1)[0]
+    if not rel_target or rel_target.startswith("/"):
+        return [], False
+    candidate = os.path.normpath(os.path.join(os.path.dirname(abs_path), rel_target))
+    try:
+        root_real = os.path.realpath(card_root)
+        cand_real = os.path.realpath(candidate)
+        if not cand_real.startswith(root_real + os.sep):
+            return [], False
+        if not os.path.isfile(cand_real):
+            return [], False
+    except OSError:
+        return [], False
+    return _read_sourcemap_sources(cand_real, max_bytes)
+
+
 def _scan_card(
     card_name: str,
     files: list[tuple[str, str]],
@@ -322,31 +513,81 @@ def _scan_card(
     *,
     max_files: int,
     max_bytes: int,
+    root_prefix: str | None = None,
 ) -> dict[str, Any]:
     """Run the js matchers over one installed card. Never raises.
 
-    HACS usually installs a card as its released, minified bundle, which the
-    matchers refuse to guess at. Such a card comes back ``unknown`` with the
-    skip counted, and the report falls back to the index's verdict on the
-    card's source repository.
+    Supports UTF-8 strict decoding, gzip-compressed bundles up to a 4 MB
+    decompressed cap, ``.js.map`` ``sourcesContent`` recovery, and
+    ``minified_safe`` rules on minified bundles without marking minified-only
+    bundles clean.
     """
     stats = ScanStats()
     findings: list[Any] = []
-    counts = {"skipped_files": 0, "unreadable": 0}
+    counts = {"file_count_skips": 0, "file_size_skips": 0, "unreadable": 0}
     skipped_minified = 0
+    skipped_compressed = 0
+    prefix = root_prefix or f"www/community/{card_name}"
+    abs_by_rel = {relative: absolute for absolute, relative in files}
+    minified_safe_rules = [rule for rule in rules if _is_minified_safe(rule)]
 
     for relative, raw in _read_files(
         files, max_files=max_files, max_bytes=max_bytes, counts=counts
     ):
-        scan_path = f"www/community/{card_name}/{relative}"
-        text = raw.decode("utf-8", "replace")
-        if looks_minified_js(scan_path, text):
-            skipped_minified += 1
+        is_gz = relative.endswith(".gz")
+        inner_rel = relative.removesuffix(".gz")
+        scan_path = f"{prefix}/{inner_rel}"
+        text, decode_err = _decode_card_bytes(
+            raw, compressed=is_gz, max_decompressed=MAX_DECOMPRESSED_BYTES
+        )
+        if decode_err == "compressed_cap":
+            skipped_compressed += 1
             continue
-        findings.extend(match_js_source(scan_path, text, rules, stats))
+        if decode_err == "unreadable" or text is None:
+            counts["unreadable"] += 1
+            continue
+
+        if not looks_minified_js(scan_path, text):
+            findings.extend(match_js_source(scan_path, text, rules, stats))
+            continue
+
+        abs_path = abs_by_rel.get(relative, "")
+        map_path = _companion_map_path(abs_path)
+        if map_path:
+            extracted, map_complete = _read_sourcemap_sources(
+                map_path, MAX_DECOMPRESSED_BYTES
+            )
+        else:
+            card_root = (
+                abs_path[: -len(relative)].rstrip("/\\")
+                if abs_path.replace("\\", "/").endswith(relative) and len(abs_path) > len(relative)
+                else os.path.dirname(abs_path)
+            )
+            extracted, map_complete = _sourcemap_from_comment(
+                text, abs_path, card_root, MAX_DECOMPRESSED_BYTES
+            )
+        bundle_verified = False
+        if extracted:
+            bundle_verified = map_complete
+            for src_rel, src_text in extracted:
+                src_scan_path = f"{prefix}/{src_rel}"
+                if looks_minified_js(src_scan_path, src_text):
+                    bundle_verified = False
+                    if minified_safe_rules:
+                        findings.extend(
+                            match_js_source(src_scan_path, src_text, minified_safe_rules, None)
+                        )
+                else:
+                    findings.extend(match_js_source(src_scan_path, src_text, rules, stats))
+        if not bundle_verified:
+            skipped_minified += 1
+            if minified_safe_rules:
+                findings.extend(
+                    match_js_source(scan_path, text, minified_safe_rules, None)
+                )
 
     findings = [finding.to_dict() for finding in dedupe_js_findings(findings)]
-    skipped_files = counts["skipped_files"]
+    skipped_files = counts["file_count_skips"] + counts["file_size_skips"]
     unparsed = len(stats.syntax_errors) + counts["unreadable"]
     reason = ""
     if findings:
@@ -354,11 +595,13 @@ def _scan_card(
     elif not rules:
         status = "unknown"
         reason = "the index shipped no card rules"
-    elif skipped_minified and stats.files_scanned == 0:
+    elif skipped_minified and not (
+        stats.files_scanned or skipped_files or unparsed or unreadable_dirs or skipped_compressed
+    ):
         status = "unknown"
         reason = (
             f"only minified bundles installed ({skipped_minified} skipped); "
-            "the source repository's verdict applies"
+            "installed files were not verified"
         )
     elif unreadable_dirs:
         status = "unknown"
@@ -366,17 +609,22 @@ def _scan_card(
     elif unparsed:
         status = "unknown"
         reason = f"{unparsed} of {len(files)} card file(s) could not be read"
-    elif skipped_minified or skipped_files:
+    elif skipped_minified or skipped_compressed or skipped_files:
         status = "unknown"
         skipped = []
         if skipped_minified:
             skipped.append(f"{skipped_minified} minified")
+        if skipped_compressed:
+            skipped.append(f"{skipped_compressed} compressed")
         if skipped_files:
-            skipped.append(f"{skipped_files} over the size caps")
+            skipped.append(f"{skipped_files} over the scan limits")
         reason = (
             f"scan truncated: {' and '.join(skipped)} of {len(files)} "
             "card file(s) skipped"
         )
+    elif stats.files_scanned == 0:
+        status = "unknown"
+        reason = "no card source files found"
     else:
         status = "clean"
 
@@ -386,8 +634,13 @@ def _scan_card(
         "findings": findings,
         "files_scanned": stats.files_scanned,
         "unparsed_files": unparsed,
+        "unreadable_directories": unreadable_dirs,
         "skipped_files": skipped_files,
+        "file_count_skips": counts["file_count_skips"],
+        "file_size_skips": counts["file_size_skips"],
+        "source_files": len(files),
         "skipped_minified": skipped_minified,
+        "skipped_compressed": skipped_compressed,
         "cached": False,
     }
 
@@ -400,14 +653,13 @@ def scan_cards(
     max_files: int = 100,
     max_bytes: int = 2_000_000,
     cache: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] | None = None,
+    www_dir: str | None = None,
+    lovelace_resources_path: str | None = None,
 ) -> dict[str, Any]:
-    """Scan every card HACS installed under ``www/community``.
-
-    The same shape as :func:`scan_installed`, keyed by the card's directory
-    name, which is also the repository basename the index's plugin entries
-    are joined on.
+    """Scan installed Lovelace cards under ``www/community`` and optional ``www/``
+    / ``.storage/lovelace_resources``.
     """
-    fingerprint = _rules_fingerprint(rules_payload, current_version)
+    fingerprint = rules_fingerprint(rules_payload, current_version)
     rules = [
         rule
         for rule in load_rules(rules_payload)
@@ -420,49 +672,90 @@ def scan_cards(
         "unparsed_files": 0,
         "skipped_files": 0,
         "skipped_minified": 0,
+        "skipped_compressed": 0,
     }
     cached_cards = 0
+    hacstags: dict[str, str] = {}
 
-    try:
-        entries = sorted(os.scandir(community_dir), key=lambda e: e.name)
-    except OSError:
-        entries = []
-
-    for entry in entries:
+    if www_dir is None and lovelace_resources_path is None:
+        discovery_incomplete = False
         try:
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
+            entries = sorted(os.scandir(community_dir), key=lambda e: e.name)
+        except FileNotFoundError:
+            entries = []
         except OSError:
-            continue
+            entries = []
+            discovery_incomplete = True
 
-        files, unreadable_dirs = _walk(entry.path, _is_card_source)
+        card_targets: list[tuple[str, str, bool, str]] = []
+        for entry in entries:
+            try:
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+            except OSError:
+                discovery_incomplete = True
+                continue
+            card_targets.append(
+                (entry.name, entry.path, False, f"www/community/{entry.name}")
+            )
+    else:
+        inventory = discover_card_inventory(
+            community_dir,
+            www_dir=www_dir,
+            lovelace_resources_path=lovelace_resources_path,
+        )
+        discovery_incomplete = bool(inventory["discovery_incomplete"])
+        hacstags = dict(inventory["hacstags"])
+        card_targets = []
+        for name in inventory["cards"]:
+            loc = inventory["locations"].get(name)
+            if loc is None:
+                card_targets.append((name, "", False, f"www/community/{name}"))
+            else:
+                card_targets.append(
+                    (name, loc["path"], bool(loc["is_file"]), loc["root_prefix"])
+                )
+
+    for name, path, is_file, root_prefix in card_targets:
+        if not path:
+            files, unreadable_dirs = [], 0
+        elif is_file:
+            files, unreadable_dirs = [(path, os.path.basename(path))], 0
+        else:
+            files, unreadable_dirs = _walk(path, _is_card_source)
+
+        sig_files = _card_signature_files(files)
         result, was_cached = _cached(
             cache,
             # Namespaced: the integration scan shares this cache, and a card
             # can be named after a domain.
-            f"card:{entry.name}",
-            _signature(files, unreadable_dirs, fingerprint, max_files, max_bytes),
-            lambda: _scan_card(
-                entry.name,
+            f"card:{name}",
+            _signature(sig_files, unreadable_dirs, fingerprint, max_files, max_bytes),
+            partial(
+                _scan_card,
+                name,
                 files,
                 unreadable_dirs,
                 rules,
                 max_files=max_files,
                 max_bytes=max_bytes,
+                root_prefix=root_prefix,
             ),
         )
         cached_cards += was_cached
 
-        cards[entry.name] = result
+        cards[name] = result
         for key in totals:
             totals[key] += result.get(key, 0)
 
     return {
         "cards": cards,
+        "discovery_incomplete": discovery_incomplete,
         **totals,
         "cached_cards": cached_cards,
         "rules_matchable": len(rules),
         "rule_ids": sorted(rule.id for rule in rules),
         "rules_fingerprint": fingerprint,
         "engine_version": ENGINE_VERSION,
+        **({"hacstags": hacstags} if hacstags else {}),
     }

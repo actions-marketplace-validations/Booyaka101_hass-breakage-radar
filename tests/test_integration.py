@@ -12,13 +12,13 @@ import json
 import re
 
 import pytest
+from conftest import FakeCoordinator
+from conftest import report_with_confirmed_fixtures as build_report
 
 from custom_components.breakage_radar.const import ATTR_SCHEDULE, MAX_DETAILS
 from custom_components.breakage_radar.discovery import discover_installed
-from conftest import FakeCoordinator
-from custom_components.breakage_radar.report import build_report, validate_index
+from custom_components.breakage_radar.report import validate_index
 from custom_components.breakage_radar.sensor import BreakageRadarSensor
-
 
 # --------------------------------------------------------------------------- #
 # discover_installed
@@ -65,10 +65,12 @@ def test_pages_root_holds_only_published_artifacts(repo_root):
     published = sorted(p.name for p in (repo_root / "docs").iterdir())
     assert published == [
         ".nojekyll",
+        "badges.json",
         "feed.xml",
         "feed.xsl",
         "index.html",
         "index.json",
+        "rules-history.json",
     ], published
 
 
@@ -197,7 +199,7 @@ def test_worked_example_report(sample_index):
             "file": "custom_components/fixture_tracker/device_tracker.py",
             "line": 12,
             "confidence": "high",
-            "source": "index",
+            "source": "local",
             "when": "upcoming",
             "days_until": None,
             "due": "May 2027",
@@ -211,7 +213,7 @@ def test_worked_example_report(sample_index):
     assert report["index_generated_utc"] == "2026-08-08T09:00:00Z"
 
 
-def test_clean_and_unknown_domains_are_separated(sample_index):
+def test_index_clean_is_not_installed_clean(sample_index):
     report = build_report(
         sample_index,
         {
@@ -222,10 +224,11 @@ def test_clean_and_unknown_domains_are_separated(sample_index):
         },
     )
     assert report["affected_count"] == 1
-    assert report["clean_domains"] == ["lookalike_tracker"]
+    assert report["clean_domains"] == []
+    assert "installed source was not verified" in report["not_in_index_reasons"]["lookalike_tracker"]
     # Breakage Radar holds itself to the same standard as everything else, so
     # it is counted and reported on like any other installed integration.
-    assert report["not_in_index"] == ["breakage_radar", "something_local"]
+    assert report["not_in_index"] == ["breakage_radar", "lookalike_tracker", "something_local"]
     assert report["installed_count"] == 4
 
 
@@ -353,7 +356,7 @@ def test_repairs_issue_is_raised_and_cleared(sample_index):
     placeholders = ir.created[(DOMAIN, ISSUE_ID)]["translation_placeholders"]
     assert placeholders["count"] == "1"
     assert placeholders["earliest"] == "2027.5"
-    assert ir.created[(DOMAIN, ISSUE_ID)]["is_fixable"] is False
+    assert ir.created[(DOMAIN, ISSUE_ID)]["is_fixable"] is True
 
     async_sync_issue(None, build_report(sample_index, {}))
     assert (DOMAIN, ISSUE_ID) not in ir.created
@@ -465,11 +468,13 @@ def test_an_ignored_repair_survives_unload_and_setup_again(sample_index):
     assert DOMAIN not in hass.data
 
 
-def test_removing_the_entry_takes_the_repairs_issues_with_it(sample_index):
+def test_removing_the_entry_removes_repairs_and_baseline(sample_index, monkeypatch):
     """Unloading no longer cleans up, so the config entry's removal is where
     the sweep happens -- summary and alert issues alike."""
     import asyncio
+    from unittest.mock import AsyncMock
 
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers import issue_registry as ir
 
@@ -482,14 +487,18 @@ def test_removing_the_entry_takes_the_repairs_issues_with_it(sample_index):
 
     ir.created.clear()
     hass = HomeAssistant()
+    entry = ConfigEntry()
+    storage = AsyncMock()
+    monkeypatch.setattr("custom_components.breakage_radar.baseline_store", lambda *_: storage)
     report = build_report(
         sample_index, {"fixture_tracker": "0.1.0"}, current_version="2027.5"
     )
     async_sync_issue(hass, report)
     assert (DOMAIN, "broken_now_fixture_tracker") in ir.created
 
-    asyncio.run(async_remove_entry(hass, None))
+    asyncio.run(async_remove_entry(hass, entry))
     assert not [key for key in ir.created if key[0] == DOMAIN]
+    storage.async_remove.assert_awaited_once()
 
 
 # --------------------------------------------------------------------------- #
